@@ -151,7 +151,7 @@ async def process_callback_outbox() -> None:
 
 
 # Rate limit for the "unknown eSIM" fallback sweep below.
-_esim_sweep_at = 0.0
+_esim_sweep_at: float | None = None
 
 
 async def refresh_orders_for_esim_event(data: dict[str, Any]) -> int:
@@ -175,7 +175,8 @@ async def refresh_orders_for_esim_event(data: dict[str, Any]) -> int:
     global _esim_sweep_at
     now_monotonic = time.monotonic()
     if (
-        settings.ESIM_EVENT_SWEEP_COOLDOWN_SECONDS
+        _esim_sweep_at is not None
+        and settings.ESIM_EVENT_SWEEP_COOLDOWN_SECONDS
         and now_monotonic - _esim_sweep_at < settings.ESIM_EVENT_SWEEP_COOLDOWN_SECONDS
     ):
         log.info("eSIM event sweep skipped (cooldown): sim_id=%s", sim_id or "unknown")

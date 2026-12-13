@@ -582,7 +582,7 @@ class ProtocolAndEventTests(unittest.IsolatedAsyncioTestCase):
             patch.object(settings, "DB_PATH", str(Path(self.tmp.name) / "test.db")),
             patch.object(orders, "order_locks", {}),
             patch.object(queues, "webhook_lock", asyncio.Lock()),
-            patch.object(queues, "_esim_sweep_at", 0.0),
+            patch.object(queues, "_esim_sweep_at", None),
         ]
         for patcher in self.patches:
             patcher.start()
@@ -688,7 +688,9 @@ class ProtocolAndEventTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(orders, "refresh_order", AsyncMock(return_value={})) as refresh,
             patch.object(settings, "ESIM_EVENT_SWEEP_COOLDOWN_SECONDS", 3600),
+            patch.object(queues, "time") as clock,
         ):
+            clock.monotonic.return_value = 1.0
             await queues.process_webhook_events()
             self.queue_event({"id": "e4", "type": "esim.failed", "data": {"sim_id": "SIM-unknown"}})
             await queues.process_webhook_events()
