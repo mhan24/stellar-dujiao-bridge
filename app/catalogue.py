@@ -126,17 +126,25 @@ def wallet_capacity_for_plan(
     return min(max(int(remaining // unit_cost), 0), settings.STELLAR_MAX_QUANTITY_PER_PLAN)
 
 
-def plan_route_label(raw: dict[str, Any], language: str = "zh-CN") -> str:
+def plan_route_code(raw: dict[str, Any]) -> str:
     breakout = str((raw.get("coverage") or {}).get("breakout_ip_country_code") or "").upper().strip()
-    if breakout and breakout not in {"HK", "SG"}:
-        return {"zh-CN": "非香港", "zh-TW": "非香港", "en-US": "Non-Hong Kong"}.get(language, "非香港")
+    if breakout:
+        return breakout
     marker = " ".join(str(raw.get(key) or "") for key in ("name", "sku", "slug")).lower()
-    singapore = breakout == "SG" if breakout else "nonhkip" in marker
+    return "SG" if "nonhkip" in marker else "HK"
+
+
+def plan_route_label(raw: dict[str, Any], language: str = "zh-CN") -> str:
+    route = plan_route_code(raw)
+    if route not in {"HK", "SG"}:
+        return {"zh-CN": "非香港", "zh-TW": "非香港", "en-US": "Non-Hong Kong"}.get(language, "非香港")
     labels = {"zh-CN": ("新加坡", "香港"), "zh-TW": ("新加坡", "香港"), "en-US": ("Singapore", "Hong Kong")}
-    return labels.get(language, labels["zh-CN"])[0 if singapore else 1]
+    return labels.get(language, labels["zh-CN"])[0 if route == "SG" else 1]
 
 
 ALLOWED_COVERAGES = (("CN",), ("CN", "HK"), ("CN", "HK", "MO"))
+MIN_ALLOWANCE_MB = 1024
+DOUBLE_DATA_PRICE_FACTOR = Decimal("1.10")
 
 
 def coverage_codes(raw: dict[str, Any]) -> tuple[str, ...]:
@@ -151,9 +159,14 @@ def is_mainland_china_plan(raw: dict[str, Any]) -> bool:
     return coverage_codes(raw) in ALLOWED_COVERAGES
 
 
-def comparable_profile(plan: dict[str, Any], *, include_vpn_days: bool = True) -> str:
+def comparable_profile(plan: dict[str, Any], *, for_selection: bool = False) -> str:
     coverage = plan.get("coverage") or {}
     networks = sorted(json.dumps(network, sort_keys=True) for network in coverage.get("networks") or [])
+    activation = plan.get("activation")
+    if for_selection and isinstance(activation, dict):
+        # Billing start alone cannot justify a worse offer. Checkout still
+        # compares the full activation terms against the order snapshot.
+        activation = {k: v for k, v in activation.items() if k != "billing_starts"} or None
     return json.dumps(
         {
             "coverage_codes": coverage_codes(plan),
@@ -162,12 +175,12 @@ def comparable_profile(plan: dict[str, Any], *, include_vpn_days: bool = True) -
             "networks": networks,
             "type": (plan.get("data") or {}).get("type", "fixed"),
             "speed": plan.get("speed"),
-            "activation": plan.get("activation"),
+            "activation": activation,
             "topup": plan.get("topup"),
             "tethering": plan.get("tethering_allowed"),
             "fair_use": plan.get("fair_use"),
             "configurable": is_daily_configurable(plan),
-            "vpn_validity_days": (plan.get("vpn") or {}).get("validity_days") if include_vpn_days else None,
+            "vpn_validity_days": None if for_selection else (plan.get("vpn") or {}).get("validity_days"),
         },
         sort_keys=True,
     )
@@ -213,7 +226,7 @@ def ranked_mainland_plans(plans: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if str((plan.get("price") or {}).get("currency") or "").upper() != "EUR":
             continue
         unit_price = plan_price_per_gb(plan)
-        if unit_price.is_finite() and unit_price > 0:
+        if unit_price.is_finite() and unit_price > 0 and allowance_mb(plan) >= MIN_ALLOWANCE_MB:
             candidates.append(plan)
 
     # A larger allowance at no higher price ranks first by EUR/GB. At equal
@@ -222,25 +235,30 @@ def ranked_mainland_plans(plans: list[dict[str, Any]]) -> list[dict[str, Any]]:
         unit, cost, days, sku, plan_id = plan_rank_key(plan)
         return unit, cost, days, -int((plan.get("vpn") or {}).get("validity_days") or 0), sku, plan_id
 
-    offers: dict[str, list[tuple[Decimal, int, Decimal, int]]] = {}
+    offers: dict[tuple[tuple[str, ...], str], list[tuple[str, Decimal, int, Decimal, int]]] = {}
     seen_skus: set[str] = set()
     ranked = []
     for plan in sorted(candidates, key=rank):
         sku = str(plan.get("sku") or "").strip()
         if sku and sku in seen_skus:
             continue
-        profile = comparable_profile(plan, include_vpn_days=False)
-        peers = offers.setdefault(profile, [])
+        profile = comparable_profile(plan, for_selection=True)
+        peers = offers.setdefault((coverage_codes(plan), plan_route_code(plan)), [])
         size = allowance_mb(plan)
         days = plan_duration_days(plan)
         price = Decimal(product_price(plan))
         vpn = int((plan.get("vpn") or {}).get("validity_days") or 0)
         if any(
-            mb >= size and duration >= days and cost <= price and included >= vpn
-            for mb, duration, cost, included in peers
+            duration >= days
+            and included >= vpn
+            and (
+                (peer_profile == profile and mb >= size and cost <= price)
+                or (mb >= 2 * size and max(cost, price) <= min(cost, price) * DOUBLE_DATA_PRICE_FACTOR)
+            )
+            for peer_profile, mb, duration, cost, included in peers
         ):
             continue
-        peers.append((size, days, price, vpn))
+        peers.append((profile, size, days, price, vpn))
         seen_skus.add(sku)
         ranked.append(plan)
     return ranked
