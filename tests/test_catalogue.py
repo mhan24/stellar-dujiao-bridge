@@ -10,7 +10,7 @@ from app import api, catalogue, presentation, settings, stellar_client, util
 
 class CatalogueLifecycleTests(unittest.TestCase):
     @staticmethod
-    def portfolio_plan(id, gb, days, price, route="SG"):
+    def mainland_plan(id, gb, days, price, route="SG"):
         return {
             "id": id,
             "sku": id,
@@ -23,26 +23,48 @@ class CatalogueLifecycleTests(unittest.TestCase):
             "price": {"amount": str(price), "currency": "EUR"},
         }
 
-    def test_portfolio_covers_allowances_validities_and_routes_with_ten_skus(self):
-        make = self.portfolio_plan
-        anchors = [
-            make("best", 20, 20, "4.00", "HK"),
-            make("small", 3, 20, ".90", "HK"),
-            make("short", 10, 7, "3.10"),
-            make("large", 50, 20, "16.00", "HK"),
-            make("long", 10, 30, "3.30"),
+    def test_top_thirty_by_price_per_gb_without_route_or_size_quotas(self):
+        make = self.mainland_plan
+        # 30 similarly sized SG plans beat every former quota candidate.
+        winners = [make(f"sku-{i}", 10, 10 + i, Decimal(i) / 100) for i in range(1, 31)]
+        others = [
+            make("small-short-hk", 1, 1, ".04", "HK"),
+            make("large-long", 50, 60, "2.00"),
+            make("over-budget", 500, 30, "3.00"),
+            dict(make("regional", 500, 30, "0.01"), coverage={"codes": ["CN", "HK", "TW"]}),
+            dict(make("hk", 500, 30, "0.01"), destination="Hong Kong", coverage={"codes": ["HK"]}),
+            dict(make("inactive", 500, 30, "0.01"), available=False),
         ]
-        pool = anchors + [make(f"value-{i}", i, 10, Decimal(i) * Decimal(".21")) for i in range(4, 19)]
-        with patch.object(settings, "TOP_PLAN_LIMIT", 10):
-            selected = catalogue.best_mainland_plan_ids(pool, Decimal("20"))
-            self.assertEqual(len(selected), 10)
-            self.assertTrue({p["id"] for p in anchors} <= selected)
-            self.assertEqual(selected, catalogue.best_mainland_plan_ids(list(reversed(pool)), Decimal("20")))
-            limited = catalogue.best_mainland_plan_ids(pool, Decimal("1"))
-            self.assertEqual(limited, {"small", "value-4"})
+        winners[0]["destination"] = "China mainland"
+        pool = others + list(reversed(winners))
+        with patch.object(settings, "TOP_PLAN_LIMIT", 30):
+            for plans in (pool, list(reversed(pool))):
+                self.assertEqual(catalogue.best_mainland_plan_ids(plans, Decimal("2")), {p["id"] for p in winners})
+
+    def test_bundle_ranks_active_skus_by_unit_price_and_preserves_retired_skus(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(settings, "DB_PATH", str(Path(directory) / "bridge.db")),
+            patch.object(settings, "TOP_PLAN_LIMIT", 30),
+        ):
+            util.init_db()
+            cheap = self.mainland_plan("cheap-total", 1, 1, "0.50")
+            bulk = self.mainland_plan("best-per-gb", 100, 10, "9.00")
+            catalogue.upsert_plans([cheap])
+            others = [self.mainland_plan(f"plan-{i}", 10, i - 99, Decimal(i) / 100) for i in range(100, 130)]
+            catalogue.upsert_plans([cheap, *reversed(others), bulk])
+            rows = presentation.available_plan_rows()
+            bundle = presentation.product_bundle(
+                rows, {"available_balance": Decimal("10"), "currency": "EUR"}, catalogue_fresh=True
+            )
+            active = [sku["sku_code"] for sku in bundle["skus"] if sku["is_active"]]
+            self.assertEqual(active, ["best-per-gb"] + [f"plan-{i}" for i in range(100, 129)])
+            self.assertEqual(bundle["price_amount"], "1.00")
+            self.assertEqual(bundle["skus"][-1]["sku_code"], "cheap-total")
+            self.assertEqual(bundle["skus"][-1]["stock_quantity"], 0)
 
     def test_unit_price_precedes_total_price_and_validity(self):
-        make = self.portfolio_plan
+        make = self.mainland_plan
         cheap = make("cheap", 1, 10, "1.00", "HK")
         longer = make("longer", 1, 29, "1.02", "HK")
         with patch.object(settings, "TOP_PLAN_LIMIT", 1):
@@ -56,119 +78,127 @@ class CatalogueLifecycleTests(unittest.TestCase):
             equal_price_longer = make("equal-price-longer", 3, 20, ".60", "HK")
             self.assertEqual(catalogue.best_mainland_plan_ids([small, equal_price_longer]), {"equal-price-longer"})
 
-    def test_small_and_short_coverage_survives_a_dominating_bulk_plan(self):
-        small = self.portfolio_plan("small-short", 1, 7, "1.00")
-        bulk = self.portfolio_plan("bulk-long", 50, 30, "1.00")
-        self.assertEqual(catalogue.best_mainland_plan_ids([small, bulk]), {"small-short", "bulk-long"})
-        with patch.object(settings, "TOP_PLAN_LIMIT", 0):
-            self.assertEqual(catalogue.best_mainland_plan_ids([small, bulk]), {"bulk-long"})
+    def test_equal_specs_and_repeated_sku_codes_do_not_consume_slots(self):
+        cheap = self.mainland_plan("a", 10, 7, "1.00")
+        duplicate = dict(self.mainland_plan("b", 10, 8, "1.01"), sku="a")
+        other = self.mainland_plan("c", 10, 7, "1.02")
+        distinct = self.mainland_plan("d", 10, 10, "1.03")
+        with patch.object(settings, "TOP_PLAN_LIMIT", 2):
+            self.assertEqual(catalogue.best_mainland_plan_ids([duplicate, distinct, other, cheap]), {"a", "d"})
 
     def test_explicit_exit_ip_takes_precedence_over_name_marker(self):
-        p = self.portfolio_plan("p", 1, 7, ".51", "SG")
+        p = self.mainland_plan("p", 1, 7, ".51", "SG")
         self.assertEqual(catalogue.plan_route_label(p), "新加坡")
         p["name"] = "China nonhkip"
         p["coverage"]["breakout_ip_country_code"] = "HK"
         self.assertEqual(catalogue.plan_route_label(p), "香港")
 
-    def test_only_no_more_expensive_upgrades_dominate_equivalent_service(self):
-        def plan(id, gb, days, price, **fields):
-            return dict(
-                id=id,
-                name="China",
-                destination="China",
-                available=True,
-                coverage={"codes": ["CN"]},
-                validity_days=days,
-                data={"megabytes": gb * 1024},
-                price={"currency": "EUR", "amount": price},
-                **fields,
-            )
-
-        short = plan("short", 50, 15, "14.21")
-        long = plan("long", 50, 30, "14.21")
-        with patch.object(settings, "TOP_PLAN_LIMIT", 0):
-            self.assertEqual(catalogue.best_mainland_plan_ids([short, long]), {"long"})
-            # The better package must still be affordable.
-            premium = dict(long, price={"currency": "EUR", "amount": "14.22"})
-            self.assertEqual(catalogue.best_mainland_plan_ids([short, premium], Decimal("14.21")), {"short"})
-            self.assertEqual(catalogue.best_mainland_plan_ids([short, premium]), {"short", "long"})
-            # A larger allowance at a higher total price remains a separate choice.
-            self.assertEqual(
-                catalogue.best_mainland_plan_ids([plan("small", 3, 30, "1.00"), plan("large", 5, 30, "1.01")]),
-                {"small", "large"},
-            )
-            # Meaningfully different prices and service conditions remain choices.
-            self.assertEqual(
-                catalogue.best_mainland_plan_ids([plan("small", 3, 30, "1.00"), plan("large", 5, 30, "1.02")]),
-                {"small", "large"},
-            )
-            self.assertEqual(catalogue.best_mainland_plan_ids([short, dict(long, speed="5G")]), {"short", "long"})
-            self.assertEqual(
-                catalogue.best_mainland_plan_ids([short, dict(long, name="China nonhkip")]), {"short", "long"}
-            )
-
-    def test_affordability_and_dominated_plans(self):
-        def plan(id, gb, days, price, singapore=False):
-            return {
-                "id": id,
-                "name": "China nonhkip" if singapore else "China",
-                "destination": "China",
-                "available": True,
-                "coverage": {"codes": ["CN"]},
-                "validity_days": days,
-                "data": {"megabytes": gb * 1024},
-                "price": {"currency": "EUR", "amount": price},
-            }
-
+    def test_dominance_accounts_for_service_and_included_vpn_duration(self):
+        best = dict(self.mainland_plan("long", 20, 30, "5.10"), vpn={"validity_days": 37})
         plans = [
-            plan("20-short", 20, 20, "5.22"),
-            plan("20-long", 20, 30, "5.10"),
-            plan("100-expensive", 100, 60, "27.59"),
-            plan("50-short", 50, 15, "13.66", True),
-            plan("50-long", 50, 30, "11.23", True),
-            plan("sg-short", 20, 20, "5.22", True),
+            best,
+            dict(best, id="alias", sku="alt", destination="China mainland"),
+            dict(self.mainland_plan("short", 20, 20, "5.10"), vpn={"validity_days": 27}),
+            dict(self.mainland_plan("small", 10, 20, "5.22"), vpn={"validity_days": 27}),
+            dict(self.mainland_plan("extra-vpn", 10, 20, "5.22"), vpn={"validity_days": 60}),
+            self.mainland_plan("longer", 10, 45, "5.10"),
+            self.mainland_plan("cheaper", 10, 20, "4.12"),
+            self.mainland_plan("other-route", 10, 20, "6.00", "HK"),
+            dict(self.mainland_plan("other-network", 10, 20, "6.00"), speed="5G"),
         ]
-        self.assertEqual(catalogue.best_mainland_plan_ids(plans, Decimal("18.52")), {"20-long", "50-long", "sg-short"})
-        self.assertEqual(catalogue.best_mainland_plan_ids(plans, Decimal("5.10")), {"20-long"})
-        self.assertEqual(catalogue.best_mainland_plan_ids(plans, Decimal("0")), set())
+        with patch.object(settings, "TOP_PLAN_LIMIT", 0):
+            expected = {"alias", "extra-vpn", "longer", "cheaper", "other-route", "other-network"}
+            self.assertEqual(catalogue.best_mainland_plan_ids(plans), expected)
+            self.assertEqual(catalogue.best_mainland_plan_ids(list(reversed(plans))), expected)
 
-    def test_china_destinations_share_deduplication_and_keep_distinct_routes(self):
-        plan = {
-            "id": "hk",
-            "name": "China 50GB 30Days",
-            "destination": "China",
-            "available": True,
-            "coverage": {"codes": ["CN"]},
-            "validity_days": 30,
-            "data": {"megabytes": 51200},
-            "price": {"currency": "EUR", "amount": "11.23"},
-        }
-        singapore = dict(plan, id="sg", name="China 50GB 30Days (nonhkip)")
-        mainland = dict(plan, id="mainland", destination="China mainland", price={"currency": "EUR", "amount": "11"})
-        duplicate = dict(plan, id="hk-expensive", price={"currency": "EUR", "amount": "15"})
-        self.assertEqual(catalogue.best_mainland_plan_ids([plan, singapore, mainland, duplicate]), {"mainland", "sg"})
+    def test_zero_stock_fills_only_unused_slots_after_deduplication(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(settings, "DB_PATH", str(Path(directory) / "bridge.db")),
+            patch.object(settings, "TOP_PLAN_LIMIT", 30),
+        ):
+            util.init_db()
+            affordable = [self.mainland_plan(str(i), 1, i, Decimal(i) / 10) for i in range(1, 28)]
+            costly = [self.mainland_plan(f"bulk-{i}", 100, 30 + i, 11 + i) for i in range(5)]
+            plans = affordable + costly + [dict(costly[0], id="duplicate", sku="dup")]
+            catalogue.upsert_plans(plans, Decimal("10.33"))
+            wallet = {"available_balance": Decimal("10.33"), "currency": "EUR"}
+            skus = presentation.product_bundle(presentation.available_plan_rows(), wallet, catalogue_fresh=True)["skus"]
+            self.assertEqual(len(skus), 30)
+            self.assertTrue(all(s["is_active"] for s in skus))
+            self.assertEqual([s["sku_code"] for s in skus if not s["stock_quantity"]], ["bulk-0", "bulk-1", "bulk-2"])
+            self.assertEqual(len(catalogue.best_mainland_plan_ids(plans, Decimal(0))), 30)
 
-    def test_mainland_roaming_requires_a_china_destination_and_cn_only_coverage(self):
-        for destination in ("China", "China mainland", " CHINA MAINLAND "):
-            for codes in (["CN"], ["CN", "HK"], ["HK"], []):
-                with self.subTest(destination=destination, codes=codes):
-                    self.assertEqual(
-                        catalogue.is_mainland_china_plan({"destination": destination, "coverage": {"codes": codes}}),
-                        codes == ["CN"],
-                    )
-        for destination in ("China (mainland HK Macao)", "Asia", "Hong Kong", "", None):
-            with self.subTest(destination=destination):
+    def test_unpriced_or_unmetered_plans_are_excluded(self):
+        valid = self.mainland_plan("valid", 10, 30, "1.00")
+        plans = [
+            valid,
+            dict(valid, id="other-currency", sku="usd", price={"currency": "USD", "amount": ".01"}),
+            self.mainland_plan("zero-data", 0, 30, ".01"),
+            self.mainland_plan("free", 1, 30, "0"),
+            self.mainland_plan("nan", 1, 30, "NaN"),
+        ]
+        self.assertEqual(catalogue.best_mainland_plan_ids(plans), {"valid"})
+
+    def test_coverage_requires_exactly_one_of_three_combinations(self):
+        for codes in (["CN"], ["hk", " CN "], ["MO", "HK", "cn"], ["CN", "CN", "HK"]):
+            with self.subTest(codes=codes):
+                self.assertTrue(catalogue.is_mainland_china_plan({"coverage": {"codes": codes}}))
+        for codes in (
+            [],
+            None,
+            ["HK"],
+            ["MO"],
+            ["HK", "MO"],
+            ["CN", "MO"],
+            ["CN", "HK", "MO", "TW"],
+            ["CN", "JP"],
+            ["CN", None],
+            ["CN", ""],
+        ):
+            with self.subTest(codes=codes):
                 self.assertFalse(
-                    catalogue.is_mainland_china_plan({"destination": destination, "coverage": {"codes": ["CN"]}})
+                    catalogue.is_mainland_china_plan({"destination": "China", "coverage": {"codes": codes}})
                 )
+
+    def test_regional_skus_share_one_ranking_and_display_actual_coverage(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(settings, "DB_PATH", str(Path(directory) / "bridge.db")),
+            patch.object(settings, "TOP_PLAN_LIMIT", 3),
+        ):
+            util.init_db()
+            plans = [
+                self.mainland_plan("cn", 10, 7, "1.50", "HK"),
+                dict(
+                    self.mainland_plan("hk", 20, 7, "2.00"),
+                    destination="China (mainland & HK) eSIM Unlimited -",
+                    coverage={"codes": ["HK", "CN"], "breakout_ip_country_code": "SG"},
+                ),
+                dict(
+                    self.mainland_plan("mo", 30, 7, "1.50"),
+                    destination="China (mainland HK Macao)",
+                    coverage={"codes": ["MO", "CN", "HK"]},
+                ),
+                self.mainland_plan("fourth", 1, 7, "0.20"),
+            ]
+            catalogue.upsert_plans(plans)
+            skus = presentation.product_bundle(presentation.available_plan_rows())["skus"]
+            self.assertEqual([s["sku_code"] for s in skus], ["mo", "hk", "cn"])
+            labels = [s["spec_values"]["zh-CN"] for s in skus]
+            self.assertTrue(labels[0].startswith("中国大陆 + 香港 + 澳门 30GB"))
+            self.assertTrue(labels[1].startswith("中国大陆 + 香港 20GB"))
+            self.assertIn("新加坡出口", labels[1])
+            self.assertTrue(labels[2].startswith("中国大陆 10GB"))
+            self.assertIn("香港出口", labels[2])
 
     def test_mainland_38gb_plan_participates_in_selection(self):
         mainland = dict(
-            self.portfolio_plan("mainland-38gb", 38, 20, "10.04", "HK"),
+            self.mainland_plan("mainland-38gb", 38, 20, "10.04", "HK"),
             name="China mainland 38GB 20Days",
             destination="China mainland",
         )
-        china = self.portfolio_plan("china-20gb", 20, 20, "5.81", "HK")
+        china = self.mainland_plan("china-20gb", 20, 20, "5.81", "HK")
         with patch.object(settings, "TOP_PLAN_LIMIT", 1):
             self.assertEqual(catalogue.best_mainland_plan_ids([china, mainland], Decimal("20")), {"mainland-38gb"})
             self.assertEqual(catalogue.best_mainland_plan_ids([china, mainland], Decimal("10")), {"china-20gb"})
@@ -178,31 +208,20 @@ class CatalogueLifecycleTests(unittest.TestCase):
         self.assertEqual(catalogue.plan_route_label({"name": "China 50GB 30Days"}), "香港")
         self.assertEqual(catalogue.plan_route_label({"sku": "CN-NONHKIP"}, "en-US"), "Singapore")
 
-    def test_lowest_ten_unique_specs(self):
-        plans = [
-            {
-                "id": str(i),
-                "available": True,
-                "destination": "China",
-                "coverage": {"codes": ["CN"]},
-                "data": {"megabytes": 1024},
-                "validity_days": i,
-                "price": {"amount": str(i), "currency": "EUR"},
-            }
-            for i in range(1, 13)
-        ]
-        plans.append(dict(plans[0], id="duplicate", price={"amount": "50", "currency": "EUR"}))
-        with patch.object(settings, "TOP_PLAN_LIMIT", 10):
-            self.assertEqual(catalogue.best_mainland_plan_ids(plans), {str(i) for i in range(1, 11)})
+    def test_unit_price_is_not_rounded_before_cutoff(self):
+        better = self.mainland_plan("better", 100, 30, "19.99")
+        worse = self.mainland_plan("worse", 10, 30, "2.00")
+        with patch.object(settings, "TOP_PLAN_LIMIT", 1):
+            self.assertEqual(catalogue.best_mainland_plan_ids([worse, better]), {"better"})
 
-    def test_country_filter_is_sent_on_every_page(self):
+    def test_destination_filter_includes_multi_region_plans_on_every_page(self):
         async def run():
             client = stellar_client.StellarClient()
             with patch.object(client, "request", AsyncMock(return_value={})) as request:
                 await client.list_plans(page=2, per_page=100)
                 self.assertEqual(
                     request.call_args.kwargs["params"],
-                    {"page": 2, "per_page": 100, "country_code": "CN", "destination": "China"},
+                    {"page": 2, "per_page": 100, "destination": "China"},
                 )
 
         asyncio.run(run())
@@ -221,7 +240,7 @@ class CatalogueLifecycleTests(unittest.TestCase):
             for i in range(1, 8)
         ]
         plans += [
-            dict(plans[0], id="regional", coverage={"codes": ["CN", "HK"]}),
+            dict(plans[0], id="regional", coverage={"codes": ["CN", "HK", "TW"]}),
             dict(plans[0], id="disabled", available=False),
             dict(plans[0], id="expensive_duplicate", price={"amount": "9", "currency": "EUR"}),
         ]

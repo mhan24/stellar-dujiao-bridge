@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import time
 from decimal import Decimal
 from pathlib import Path
 
@@ -83,12 +84,17 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--install-triggers", action="store_true")
+    parser.add_argument("--watch", action="store_true", help="Recheck every 15 seconds inside Docker")
     args = parser.parse_args()
     db_path = os.environ["DUJIAO_DB_PATH"]
     product_id = int(os.environ["SORT_PRODUCT_ID"])
     if args.install_triggers:
         install_sort_triggers(db_path, product_id)
         print("Installed transaction-level SKU sorting triggers", flush=True)
-    count = sort_skus(db_path, product_id)
-    if count:
-        print(f"Updated sort_order for {count} active SKUs", flush=True)
+    while True:
+        count = sort_skus(db_path, product_id)
+        if count:
+            print(f"Updated sort_order for {count} active SKUs", flush=True)
+        if not args.watch:
+            break
+        time.sleep(15)

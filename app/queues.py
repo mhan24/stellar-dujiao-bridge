@@ -209,10 +209,10 @@ async def process_webhook_events() -> None:
                 data = event.get("data") or {}
                 if event_type == "catalogue.updated":
                     await catalogue.reconcile_catalogue_event(event, saved["received_at"])
-                elif event_type.startswith("esim."):
+                elif event_type in {"esim.fulfilled", "esim.failed", "vpn.fulfilled", "vpn.failed"}:
                     await refresh_orders_for_esim_event(data)
-                else:
-                    stellar_id = data.get("order_id") or (data.get("id") if event_type.startswith("order.") else None)
+                elif event_type.startswith("order."):
+                    stellar_id = data.get("order_id") or data.get("id")
                     order = store.find_order_by_stellar_id(str(stellar_id or ""))
                     if order:
                         from . import orders

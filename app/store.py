@@ -42,6 +42,7 @@ def insert_order(
     idempotency_key: str,
     currency: str,
     unit_cost: str,
+    quoted_unit_price: str,
     plan_snapshot_json: str,
     created_at: str,
 ) -> int:
@@ -52,8 +53,8 @@ def insert_order(
             INSERT INTO orders (
                 order_no, downstream_order_no, callback_url, plan_id, quantity, days,
                 idempotency_key, status, currency, next_poll_at, created_at, updated_at,
-                unit_cost, plan_snapshot_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'creating', ?, ?, ?, ?, ?, ?)
+                unit_cost, plan_snapshot_json, quoted_unit_price
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'creating', ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 order_no,
@@ -69,6 +70,7 @@ def insert_order(
                 created_at,
                 unit_cost,
                 plan_snapshot_json,
+                quoted_unit_price,
             ),
         )
         return int(cursor.lastrowid or 0)

@@ -10,7 +10,8 @@ WORKDIR /app
 
 # requirements.txt is the locked dependency set generated from pyproject.toml.
 COPY requirements.txt ./requirements.txt
-RUN pip install --no-cache-dir -r requirements.txt
+RUN --mount=type=secret,id=pip_config,target=/etc/pip.conf \
+    pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 

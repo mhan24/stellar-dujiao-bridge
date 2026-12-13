@@ -1,0 +1,56 @@
+# Opt in to SQLite checkout protection by including this file in COMPOSE_FILE.
+x-shop-job: &shop-job
+  build: ./ops
+  user: "${DUJIAO_DB_UID:?Set DUJIAO_DB_UID to the dujiao.db owner}:${DUJIAO_DB_GID:?Set DUJIAO_DB_GID to the dujiao.db group}"
+  network_mode: none
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs:
+    - /tmp:size=64m,mode=1777
+  environment:
+    DUJIAO_DB_PATH: /shop/dujiao.db
+  volumes:
+    - &shop-db
+      type: bind
+      source: ${DUJIAO_DB_DIR:-/opt/dujiao-next/db}
+      target: /shop
+      bind:
+        create_host_path: false
+
+services:
+  quote-init:
+    <<: *shop-job
+    restart: "no"
+    volumes:
+      - *shop-db
+      - quote-backups:/backups
+
+  stellar-dujiao-bridge:
+    depends_on:
+      quote-init:
+        condition: service_completed_successfully
+    environment:
+      DUJIAO_QUOTE_DB_PATH: /dujiao-readonly/dujiao.db
+    group_add:
+      - "${DUJIAO_DB_GID}"
+    volumes:
+      - <<: *shop-db
+        target: /dujiao-readonly
+        read_only: true
+
+  sku-sort:
+    <<: *shop-job
+    init: true
+    profiles: [sku-sort]
+    restart: unless-stopped
+    depends_on:
+      quote-init:
+        condition: service_completed_successfully
+    environment:
+      DUJIAO_DB_PATH: /shop/dujiao.db
+      SORT_PRODUCT_ID: ${SORT_PRODUCT_ID:-}
+    command: ["python", "sort_skus.py", "--install-triggers", "--watch"]
+
+volumes:
+  quote-backups:

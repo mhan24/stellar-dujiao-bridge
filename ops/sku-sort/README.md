@@ -4,7 +4,18 @@
 
 仅修改指定商品的有效、未删除 SKU 的 `sort_order`。价格、库存、上下架状态不变；排序已经正确时不写入。使用 SQLite 事务与原生同步串行，同步数据提交时排序同步提交，避免等待 timer 的窗口。适用于当前使用 SQLite 且按排序值降序展示的独角部署；不是通用的独角数据库接口。
 
-## 安装
+## Docker Compose
+
+先按照[报价保护](../order-quotes/README.md)启用独角 SQLite 覆盖文件，并备份独角数据库。已有宿主机 `dujiao-sku-sort.timer` 时先停用，避免两套任务同时写入。将下列设置添加到项目根目录 `.env`，把 107 改成独角后台的实际本地商品 ID。
+
+```dotenv
+COMPOSE_PROFILES=sku-sort
+SORT_PRODUCT_ID=107
+```
+
+执行 `docker compose up -d --build`。检查 `docker compose logs --tail=30 sku-sort`。容器使用独角库的所有者身份安装排序触发器，并每 15 秒复核一次，不需要访问网络。此功能会更改独角商品的展示顺序，不改变桥接的每 GB 单价选品逻辑。停用时先执行 `docker compose stop sku-sort`，移除 profile，并按下文说明清理排序触发器。
+
+## 宿主机安装（可选）
 
 先用 SQLite backup API 备份数据库。示例假设独角位于 `/opt/dujiao-next`：
 

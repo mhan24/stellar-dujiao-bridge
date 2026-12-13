@@ -62,3 +62,5 @@ jobs:
           test "$(docker exec bridge id -u)" = "10001"
           docker logs bridge | tail -20
           docker rm -f bridge
+      - name: Compose checkout protection, SKU sorting and minute sync
+        run: bash tests/compose-smoke.sh

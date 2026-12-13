@@ -192,6 +192,24 @@ def _migrate_hot_path_indexes(db: sqlite3.Connection) -> None:
         db.execute(statement)
 
 
+def _migrate_catalogue_batches(db: sqlite3.Connection) -> None:
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS catalogue_batches (
+            sync_id TEXT NOT NULL, batch_index INTEGER NOT NULL,
+            batch_total INTEGER NOT NULL, received_at TEXT NOT NULL,
+            PRIMARY KEY(sync_id, batch_index)
+        )"""
+    )
+
+
+def _migrate_original_quote(db: sqlite3.Connection) -> None:
+    columns = {row[1] for row in db.execute("PRAGMA table_info(orders)")}
+    if "quoted_unit_price" not in columns:
+        db.execute("ALTER TABLE orders ADD COLUMN quoted_unit_price TEXT")
+    if "charge_review" not in columns:
+        db.execute("ALTER TABLE orders ADD COLUMN charge_review INTEGER NOT NULL DEFAULT 0")
+
+
 # Numbered, ordered migrations. Each step is idempotent so databases created by
 # earlier releases (user_version = 0 but partially migrated) upgrade in place.
 MIGRATIONS = (
@@ -199,6 +217,8 @@ MIGRATIONS = (
     ("order purchase and cancellation columns", _migrate_purchase_columns),
     ("queue retry and dead-letter columns", _migrate_queue_columns),
     ("hot path indexes", _migrate_hot_path_indexes),
+    ("catalogue webhook batches", _migrate_catalogue_batches),
+    ("original checkout unit price", _migrate_original_quote),
 )
 
 
