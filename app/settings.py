@@ -87,7 +87,7 @@ ESIM_EVENT_SWEEP_COOLDOWN_SECONDS = _float("ESIM_EVENT_SWEEP_COOLDOWN_SECONDS", 
 # Product selection
 PRODUCT_BUNDLE_ID = 900000001
 TOP_PLAN_LIMIT = _int("TOP_PLAN_LIMIT", "30")
-PLAN_SELECTION_MODEL = "mainland-price-per-gb-v2"
+PLAN_SELECTION_MODEL = "mainland-price-per-gb-v3"
 
 
 def validate() -> list[str]:

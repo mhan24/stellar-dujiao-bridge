@@ -93,6 +93,38 @@ class CatalogueLifecycleTests(unittest.TestCase):
         p["coverage"]["breakout_ip_country_code"] = "HK"
         self.assertEqual(catalogue.plan_route_label(p), "香港")
 
+    def test_one_gb_floor_also_applies_to_zero_stock_backfill(self):
+        base = self.mainland_plan("1GB", 1, 7, "0.56", "HK")
+        tiny = [dict(base, id=str(mb), sku=str(mb), data={"megabytes": mb}) for mb in (100, 500, 1023)]
+        self.assertEqual(catalogue.best_mainland_plan_ids(tiny, Decimal(10)), set())
+        self.assertEqual(catalogue.best_mainland_plan_ids([base, *tiny], Decimal(0)), {"1GB"})
+
+    def test_double_data_price_threshold_includes_ten_percent_across_billing_starts(self):
+        small = dict(self.mainland_plan("small", 1, 7, "1.00"), activation={"billing_starts": "First Installation"})
+        large = dict(
+            self.mainland_plan("large", 2, 7, "1.10"), activation={"billing_starts": "First Network Connection"}
+        )
+        for plans in ([small, large], [large, small]):
+            self.assertEqual(catalogue.best_mainland_plan_ids(plans), {"large"})
+        self.assertEqual(catalogue.best_mainland_plan_ids([small, dict(large, speed="5G")]), {"large"})
+        self.assertNotEqual(catalogue.comparable_profile(small), catalogue.comparable_profile(large))
+        for other in (
+            dict(large, price={"amount": "1.11", "currency": "EUR"}),
+            dict(large, data={"megabytes": 2047}),
+            dict(large, coverage={"codes": ["CN", "HK"], "breakout_ip_country_code": "SG"}),
+            dict(large, coverage={"codes": ["CN"], "breakout_ip_country_code": "HK"}),
+            dict(large, validity_days=1),
+        ):
+            with self.subTest(other=other):
+                self.assertEqual(catalogue.best_mainland_plan_ids([small, other]), {"small", "large"})
+
+    def test_same_price_smaller_allowance_cannot_survive_by_billing_start(self):
+        small = dict(self.mainland_plan("small", 3, 7, "2.00"), activation={"billing_starts": "First Installation"})
+        large = dict(
+            self.mainland_plan("large", 4, 7, "2.00"), activation={"billing_starts": "First Network Connection"}
+        )
+        self.assertEqual(catalogue.best_mainland_plan_ids([small, large]), {"large"})
+
     def test_dominance_accounts_for_service_and_included_vpn_duration(self):
         best = dict(self.mainland_plan("long", 20, 30, "5.10"), vpn={"validity_days": 37})
         plans = [
