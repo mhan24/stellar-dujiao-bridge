@@ -49,10 +49,20 @@ async def wallet_snapshot(force: bool = False) -> dict[str, Any]:
         try:
             response = await stellar.wallet()
             data = response.get("data") or {}
-            raw_balance = data.get("available_balance")
-            if raw_balance is None:
-                raw_balance = data.get("balance")
-            balance = Decimal(str(raw_balance or "0"))
+            if not isinstance(data, dict):
+                raise ValueError("Invalid Stellar wallet response")
+            raw_balance = data.get("available_balance", data.get("balance"))
+            cents = data.get("available_balance_cents")
+            if cents is not None and type(cents) is not int:
+                raise ValueError("Invalid Stellar wallet cents")
+            if raw_balance is not None:
+                balance = Decimal(str(raw_balance))
+            elif cents is not None:
+                balance = Decimal(cents) / 100
+            else:
+                raise ValueError("Missing Stellar wallet balance")
+            if not balance.is_finite() or (cents is not None and balance * 100 != cents):
+                raise ValueError("Inconsistent Stellar wallet balance")
             currency = str(data.get("currency") or response.get("currency") or "").upper()
             checked_at = iso()
             wallet_cache.update(

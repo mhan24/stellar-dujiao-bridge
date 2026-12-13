@@ -6,13 +6,14 @@ import asyncio
 import json
 import logging
 import time
+from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from fastapi import HTTPException
 
 from . import settings, wallet_balance
-from .stellar_client import stellar
+from .stellar_client import read_plan_pages, stellar
 from .util import db_connect, iso, json_load, now, parse_iso
 
 log = logging.getLogger("stellar-dujiao-bridge")
@@ -20,26 +21,31 @@ log = logging.getLogger("stellar-dujiao-bridge")
 
 catalogue_lock = asyncio.Lock()
 catalogue_last_attempt = 0.0
+BATCH_GRACE_SECONDS = 60
 
 
 def is_daily_configurable(raw: dict[str, Any]) -> bool:
-    data = raw.get("data") or {}
     duration = raw.get("duration") or {}
-    return data.get("type") == "daily" and bool(duration.get("configurable"))
+    return duration.get("configurable") is True
 
 
-def plan_duration_days(raw: dict[str, Any]) -> int | None:
+def plan_duration_days(raw: dict[str, Any]) -> int:
     duration = raw.get("duration") or {}
     if is_daily_configurable(raw):
-        return int(duration.get("default_days") or 1)
+        days = duration.get("default_days", 1)
+        minimum = duration.get("minimum_days", 1)
+        maximum = duration.get("maximum_days", 365)
+        if not all(type(n) is int for n in (days, minimum, maximum)) or not 1 <= minimum <= days <= maximum <= 365:
+            raise ValueError("Invalid Daily Unlimited duration")
+        return days
     return int(raw.get("validity_days") or duration.get("default_days") or 1)
 
 
 def product_price(raw: dict[str, Any]) -> str:
     price = raw.get("price") or {}
     amount = Decimal(str(price.get("amount") or "0"))
-    if price.get("billing_unit") == "day":
-        amount *= Decimal(plan_duration_days(raw) or 1)
+    if is_daily_configurable(raw) or price.get("billing_unit") == "day":
+        amount *= plan_duration_days(raw)
     return f"{amount:.2f}"
 
 
@@ -117,7 +123,7 @@ def wallet_capacity_for_plan(
     if unit_cost <= 0:
         return 0
     remaining = max(balance - reserved_cost, Decimal("0"))
-    return max(int(remaining // unit_cost), 0)
+    return min(max(int(remaining // unit_cost), 0), settings.STELLAR_MAX_QUANTITY_PER_PLAN)
 
 
 def plan_route_label(raw: dict[str, Any], language: str = "zh-CN") -> str:
@@ -130,146 +136,128 @@ def plan_route_label(raw: dict[str, Any], language: str = "zh-CN") -> str:
     return labels.get(language, labels["zh-CN"])[0 if singapore else 1]
 
 
+ALLOWED_COVERAGES = (("CN",), ("CN", "HK"), ("CN", "HK", "MO"))
+
+
+def coverage_codes(raw: dict[str, Any]) -> tuple[str, ...]:
+    """Normalize coverage independently of the destination name and IP breakout."""
+    codes = (raw.get("coverage") or {}).get("codes")
+    if not isinstance(codes, list) or not all(isinstance(code, str) for code in codes):
+        return ()
+    return tuple(sorted({code.strip().upper() for code in codes}))
+
+
 def is_mainland_china_plan(raw: dict[str, Any]) -> bool:
-    """Keep mainland roaming plans from either China destination with CN-only coverage."""
-    if str(raw.get("destination") or "").strip().casefold() not in {"china", "china mainland"}:
-        return False
-    coverage = raw.get("coverage") or {}
-    codes = {str(code).upper() for code in (coverage.get("codes") or []) if code}
-    if codes:
-        return codes == {"CN"}
-    return False
+    return coverage_codes(raw) in ALLOWED_COVERAGES
+
+
+def comparable_profile(plan: dict[str, Any], *, include_vpn_days: bool = True) -> str:
+    coverage = plan.get("coverage") or {}
+    networks = sorted(json.dumps(network, sort_keys=True) for network in coverage.get("networks") or [])
+    return json.dumps(
+        {
+            "coverage_codes": coverage_codes(plan),
+            "route": plan_route_label(plan),
+            "breakout": coverage.get("breakout_ip_country_code"),
+            "networks": networks,
+            "type": (plan.get("data") or {}).get("type", "fixed"),
+            "speed": plan.get("speed"),
+            "activation": plan.get("activation"),
+            "topup": plan.get("topup"),
+            "tethering": plan.get("tethering_allowed"),
+            "fair_use": plan.get("fair_use"),
+            "configurable": is_daily_configurable(plan),
+            "vpn_validity_days": (plan.get("vpn") or {}).get("validity_days") if include_vpn_days else None,
+        },
+        sort_keys=True,
+    )
+
+
+def allowance_mb(raw: dict[str, Any]) -> Decimal:
+    """Total high-speed allowance over the duration actually sold."""
+    daily_gb = (raw.get("fair_use") or {}).get("high_speed_data_gb_per_day")
+    if daily_gb is not None:
+        return Decimal(str(daily_gb)) * 1024 * plan_duration_days(raw)
+    size = Decimal(str((raw.get("data") or {}).get("megabytes") or 0))
+    return size * plan_duration_days(raw) if is_daily_configurable(raw) else size
 
 
 def plan_price_per_gb(raw: dict[str, Any]) -> Decimal:
     """Return the plan price per GB; non-metered plans sort last."""
-    data = raw.get("data") or {}
     try:
-        megabytes = Decimal(str(data.get("megabytes") or "0"))
-        if megabytes <= 0:
+        megabytes = allowance_mb(raw)
+        if not megabytes.is_finite() or megabytes <= 0:
             return Decimal("Infinity")
         return Decimal(product_price(raw)) / (megabytes / Decimal(1024))
     except (InvalidOperation, TypeError, ValueError, ZeroDivisionError):
         return Decimal("Infinity")
 
 
-def best_mainland_plan_ids(plans: list[dict[str, Any]], spendable_balance: Decimal | None = None) -> set[str]:
-    """Rank by unit cost, then total price, with allowance, validity and route coverage."""
-    candidates = [
-        plan
-        for plan in plans
-        if plan.get("available", False)
-        and plan.get("id")
-        and is_mainland_china_plan(plan)
-        and str((plan.get("price") or {}).get("currency") or "EUR").upper() == "EUR"
-        and plan_price_per_gb(plan).is_finite()
-        and Decimal(product_price(plan)) > 0
-        and (spendable_balance is None or Decimal(product_price(plan)) <= spendable_balance)
-    ]
+def plan_rank_key(plan: dict[str, Any]) -> tuple[Decimal, Decimal, int, str, str]:
+    """Rank by unrounded EUR per GB with stable tie-breakers across syncs."""
+    return (
+        plan_price_per_gb(plan),
+        Decimal(product_price(plan)),
+        -plan_duration_days(plan),
+        str(plan.get("sku") or ""),
+        str(plan["id"]),
+    )
 
-    def stable_key(plan: dict[str, Any]) -> tuple:
-        return (
-            plan_price_per_gb(plan),
-            Decimal(product_price(plan)),
-            -(plan_duration_days(plan) or 0),
-            str(plan.get("sku") or ""),
-            str(plan["id"]),
-        )
 
-    candidates.sort(key=stable_key)
-
-    def comparable_profile(plan: dict[str, Any]) -> str:
-        coverage = plan.get("coverage") or {}
-        networks = sorted(json.dumps(network, sort_keys=True) for network in coverage.get("networks", []))
-        return json.dumps(
-            {
-                "route": plan_route_label(plan),
-                "breakout": coverage.get("breakout_ip_country_code"),
-                "networks": networks,
-                "type": (plan.get("data") or {}).get("type", "fixed"),
-                "speed": plan.get("speed"),
-                "activation": plan.get("activation"),
-                "topup": plan.get("topup"),
-                "tethering": plan.get("tethering_allowed"),
-                "fair_use": plan.get("fair_use"),
-            },
-            sort_keys=True,
-        )
-
-    profiles = {str(plan.get("id")): comparable_profile(plan) for plan in candidates}
-    unique: list[dict[str, Any]] = []
-    seen_specs: set[tuple[Decimal, int | None, str]] = set()
-    for plan in candidates:
-        if not plan.get("id"):
+def ranked_mainland_plans(plans: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Remove duplicates and inferior offers before applying any SKU limit."""
+    candidates = []
+    for plan in plans:
+        if not plan.get("available") or not plan.get("id") or not is_mainland_china_plan(plan):
             continue
-        spec = (Decimal(str(plan["data"]["megabytes"])), plan_duration_days(plan), profiles[str(plan["id"])])
-        if spec in seen_specs:
+        if str((plan.get("price") or {}).get("currency") or "").upper() != "EUR":
             continue
-        seen_specs.add(spec)
-        unique.append(plan)
+        unit_price = plan_price_per_gb(plan)
+        if unit_price.is_finite() and unit_price > 0:
+            candidates.append(plan)
 
-    # Only remove an option when equivalent service offers more for no higher total price.
-    def dominated(plan: dict[str, Any]) -> bool:
+    # A larger allowance at no higher price ranks first by EUR/GB. At equal
+    # size and cost the longer validity ranks first, then longer included VPN.
+    def rank(plan: dict[str, Any]) -> tuple:
+        unit, cost, days, sku, plan_id = plan_rank_key(plan)
+        return unit, cost, days, -int((plan.get("vpn") or {}).get("validity_days") or 0), sku, plan_id
+
+    offers: dict[str, list[tuple[Decimal, int, Decimal, int]]] = {}
+    seen_skus: set[str] = set()
+    ranked = []
+    for plan in sorted(candidates, key=rank):
+        sku = str(plan.get("sku") or "").strip()
+        if sku and sku in seen_skus:
+            continue
+        profile = comparable_profile(plan, include_vpn_days=False)
+        peers = offers.setdefault(profile, [])
+        size = allowance_mb(plan)
         days = plan_duration_days(plan)
-        if days is None:
-            return False
-        size = Decimal(str(plan["data"]["megabytes"]))
         price = Decimal(product_price(plan))
-        for other in unique:
-            if other is plan or profiles[str(other["id"])] != profiles[str(plan["id"])]:
-                continue
-            other_days = plan_duration_days(other)
-            if other_days is None:
-                continue
-            other_size = Decimal(str(other["data"]["megabytes"]))
-            other_price = Decimal(product_price(other))
-            if (
-                other_size >= size
-                and other_days >= days
-                and other_price <= price
-                and (other_size > size or other_days > days)
-            ):
-                return True
-        return False
-
-    efficient = [plan for plan in unique if not dominated(plan)]
-    if settings.TOP_PLAN_LIMIT <= 0:
-        return {str(plan["id"]) for plan in efficient}
-
-    selected: list[dict[str, Any]] = []
-    selected_ids: set[str] = set()
-
-    def add(plan: dict[str, Any]) -> None:
-        if len(selected) < settings.TOP_PLAN_LIMIT and str(plan["id"]) not in selected_ids:
-            selected.append(plan)
-            selected_ids.add(str(plan["id"]))
-
-    def route_group(plan: dict[str, Any]) -> str:
-        return "HK" if plan_route_label(plan) == "香港" else "NON_HK"
-
-    if efficient:
-        add(efficient[0])
-    # One plan can cover several needs. Preserve a small/short option even if dominated.
-    coverage_pools = [
-        [p for p in unique if Decimal(str(p["data"]["megabytes"])) <= settings.PLAN_SELECTION_SMALL_GB * 1024],
-        [p for p in unique if 0 < (plan_duration_days(p) or 0) <= settings.PLAN_SELECTION_SHORT_DAYS],
-        [p for p in unique if Decimal(str(p["data"]["megabytes"])) >= settings.PLAN_SELECTION_LARGE_GB * 1024],
-        [p for p in unique if (plan_duration_days(p) or 0) >= settings.PLAN_SELECTION_LONG_DAYS],
-    ]
-    for pool in coverage_pools:
-        if pool and not any(str(p["id"]) in selected_ids for p in pool):
-            add(pool[0])
-    for group in ("HK", "NON_HK"):
-        if not any(route_group(p) == group for p in selected):
-            pool = [p for p in efficient if route_group(p) == group]
-            if pool:
-                add(pool[0])
-    for plan in efficient:
-        add(plan)
-    return {str(plan["id"]) for plan in selected}
+        vpn = int((plan.get("vpn") or {}).get("validity_days") or 0)
+        if any(
+            mb >= size and duration >= days and cost <= price and included >= vpn
+            for mb, duration, cost, included in peers
+        ):
+            continue
+        peers.append((size, days, price, vpn))
+        seen_skus.add(sku)
+        ranked.append(plan)
+    return ranked
 
 
-def upsert_plans(plans: list[dict[str, Any]], spendable_balance: Decimal | None = None) -> None:
+def best_mainland_plan_ids(plans: list[dict[str, Any]], spendable_balance: Decimal | None = None) -> set[str]:
+    """Fill spare slots with zero-stock offers only after all affordable choices."""
+    ranked = ranked_mainland_plans(plans)
+    if spendable_balance is not None:
+        # Python's stable sort preserves price per GB within each group.
+        ranked.sort(key=lambda plan: Decimal(product_price(plan)) > spendable_balance)
+    if settings.TOP_PLAN_LIMIT > 0:
+        ranked = ranked[: settings.TOP_PLAN_LIMIT]
+    return {str(plan["id"]) for plan in ranked}
+
+
+def upsert_plans(plans: list[dict[str, Any]], spendable_balance: Decimal | None = None) -> int:
     seen_ids = {str(plan.get("id")) for plan in plans if plan.get("id")}
     best_ids = best_mainland_plan_ids(plans, spendable_balance)
     with db_connect() as db:
@@ -338,6 +326,19 @@ def upsert_plans(plans: list[dict[str, Any]], spendable_balance: Decimal | None 
         else:
             db.execute("UPDATE plans SET available = 0, upstream_active = 0")
         db.commit()
+    return len(best_ids)
+
+
+def incomplete_sync_count() -> int:
+    """Count syncs still missing a successful batch after the delivery grace period."""
+    with db_connect() as db:
+        rows = db.execute(
+            """SELECT sync_id FROM catalogue_batches GROUP BY sync_id
+               HAVING min(received_at) <= ? AND
+                  (count(*) != max(batch_total) OR min(batch_total) != max(batch_total))""",
+            (iso(now() - timedelta(seconds=BATCH_GRACE_SECONDS)),),
+        ).fetchall()
+    return len(rows)
 
 
 async def sync_catalogue() -> int:
@@ -346,8 +347,11 @@ async def sync_catalogue() -> int:
     if catalogue_lock.locked():
         return 0
     async with catalogue_lock:
-        if catalogue_last_attempt and time.monotonic() - catalogue_last_attempt < settings.SYNC_INTERVAL_SECONDS:
-            return 0
+        elapsed = time.monotonic() - catalogue_last_attempt
+        if catalogue_last_attempt and elapsed < settings.SYNC_INTERVAL_SECONDS:
+            if elapsed < BATCH_GRACE_SECONDS or not incomplete_sync_count():
+                return 0
+            log.warning("Missing catalogue batches, starting full reconciliation")
         catalogue_last_attempt = time.monotonic()
         try:
             return await fetch_catalogue()
@@ -357,32 +361,14 @@ async def sync_catalogue() -> int:
 
 
 async def fetch_catalogue() -> int:
-    all_plans: list[dict[str, Any]] = []
-    page = 1
-    while True:
+    started_at = iso()
+
+    async def fetch_page(page: int) -> dict[str, Any]:
         if page > 1 and settings.STELLAR_PAGINATION_DELAY_SECONDS > 0:
             await asyncio.sleep(settings.STELLAR_PAGINATION_DELAY_SECONDS)
-        response = await stellar.list_plans(page=page, per_page=100)
-        batch = response.get("data")
-        meta = response.get("meta")
-        if not isinstance(batch, list):
-            raise ValueError("Incomplete catalogue response: data is not a list")
-        if not isinstance(meta, dict):
-            if page > 1 or not batch:
-                raise ValueError("Incomplete catalogue response: missing pagination meta")
-            meta = {}
-        try:
-            last_page = int(meta.get("last_page") or page)
-        except (TypeError, ValueError):
-            raise ValueError("Invalid catalogue pagination meta") from None
-        if last_page < page or last_page > settings.CATALOGUE_MAX_PAGES:
-            raise ValueError(f"Invalid catalogue pagination: page={page} last_page={last_page}")
-        if not batch and page < last_page:
-            raise ValueError(f"Incomplete catalogue pagination: empty page {page} of {last_page}")
-        all_plans.extend(batch)
-        if page >= last_page:
-            break
-        page += 1
+        return await stellar.list_plans(page=page, per_page=100)
+
+    all_plans = await read_plan_pages(fetch_page)
     # Guard: an empty or truncated successful response must not zero out the
     # published catalogue, so the previous snapshot keeps serving stock.
     if not all_plans:
@@ -399,16 +385,19 @@ async def fetch_catalogue() -> int:
     if not isinstance(balance, Decimal) or not balance.is_finite() or wallet.get("currency") != "EUR":
         raise ValueError("Cannot select affordable plans without a valid EUR wallet balance")
     spendable_balance = max(Decimal("0"), balance - reserved_wholesale_cost())
-    upsert_plans(all_plans, spendable_balance)
+    selected_count = upsert_plans(all_plans, spendable_balance)
     with db_connect() as db:
         db.execute("INSERT OR REPLACE INTO bridge_state(key,value) VALUES ('catalogue_synced_at',?)", (iso(),))
-    best_ids = best_mainland_plan_ids(all_plans, spendable_balance)
+        db.execute(
+            "INSERT OR REPLACE INTO bridge_state(key,value) VALUES ('catalogue_scan_started_at',?)", (started_at,)
+        )
+        db.execute("DELETE FROM catalogue_batches")
     log.info(
-        "catalogue sync complete (country_code=CN, model="
+        "catalogue sync complete (destination=China, model="
         + settings.PLAN_SELECTION_MODEL
         + "): %s plans; best mainland China plans: %s",
         len(all_plans),
-        len(best_ids),
+        selected_count,
     )
     return len(all_plans)
 
@@ -416,10 +405,25 @@ async def fetch_catalogue() -> int:
 async def reconcile_catalogue_event(event: dict[str, Any], received_at: str) -> None:
     data = event.get("data") or {}
     ids = data.get("plan_ids")
+    sync_id = data.get("sync_id")
+    batch = data.get("batch", {})
+    valid_batch = (
+        isinstance(batch, dict)
+        and isinstance(sync_id, str)
+        and bool(sync_id)
+        and type(batch.get("index")) is int
+        and type(batch.get("total")) is int
+        and 1 <= batch["index"] <= batch["total"]
+    )
     async with catalogue_lock:
-        if data.get("full_refresh_required") or not isinstance(ids, list) or not ids:
+        if (
+            data.get("full_refresh_required")
+            or not isinstance(ids, list)
+            or not 1 <= len(ids) <= 100
+            or (("batch" in data or "sync_id" in data) and not valid_batch)
+        ):
             with db_connect() as db:
-                full = db.execute("SELECT value FROM bridge_state WHERE key='catalogue_synced_at'").fetchone()
+                full = db.execute("SELECT value FROM bridge_state WHERE key='catalogue_scan_started_at'").fetchone()
             if not full or parse_iso(full[0]) < parse_iso(received_at):
                 await fetch_catalogue()
             return
@@ -431,14 +435,22 @@ async def reconcile_catalogue_event(event: dict[str, Any], received_at: str) -> 
                 raw["available"] = bool(row["upstream_active"])
                 cached[row["stellar_plan_id"]] = raw
         # Only a successful complete ID response can deactivate absent IDs.
-        returned = {str(plan["id"]) for plan in changed}
+        # Webhooks span the global catalogue. Keep foreign plans out of the
+        # China snapshot and its shrink guard, including plans that moved away.
+        returned = {str(plan["id"]): plan for plan in changed if is_mainland_china_plan(plan)}
         for plan_id in ids:
             if plan_id in cached and plan_id not in returned:
                 cached[plan_id]["available"] = False
-        cached.update({str(plan["id"]): plan for plan in changed})
+        cached.update(returned)
         wallet = await wallet_balance.wallet_snapshot(force=True)
         balance = wallet.get("available_balance")
         if not isinstance(balance, Decimal) or not balance.is_finite() or wallet.get("currency") != "EUR":
             raise ValueError("Wallet unavailable during catalogue reconciliation")
         upsert_plans(list(cached.values()), max(Decimal(0), balance - reserved_wholesale_cost()))
         # Delta updates do not extend the freshness of the last full scan.
+        if valid_batch and batch["total"] > 1:
+            with db_connect() as db:
+                db.execute(
+                    "INSERT OR IGNORE INTO catalogue_batches VALUES (?,?,?,?)",
+                    (sync_id, batch["index"], batch["total"], received_at),
+                )

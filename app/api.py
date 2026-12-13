@@ -15,7 +15,7 @@ from typing import Any
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from . import catalogue, logs, orders, presentation, queues, settings, store, util, wallet_balance
+from . import catalogue, logs, orders, presentation, queues, quotes, settings, store, util, wallet_balance
 from .security import callback_url_error, verify_dujiao_signature, verify_stellar_signature
 from .stellar_client import stellar
 from .util import iso
@@ -31,7 +31,7 @@ background_tasks: set[asyncio.Task[Any]] = set()
 def _int_field(payload: dict[str, Any], key: str) -> int:
     """Parse an integer payload field, rejecting anything else as a 400."""
     value = payload.get(key)
-    if value is None:
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
         raise HTTPException(400, "sku_id and quantity must be integers")
     try:
         return int(value)
@@ -68,6 +68,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # Bad settings raise here, before the process starts serving requests.
     for message in settings.validate():
         log.warning("%s", message)
+    quotes.verify_source()
     util.init_db()
     # Serve cached catalogue immediately; stale data has zero sellable stock.
     spawn(catalogue.sync_catalogue(), "catalogue-initial-sync")
@@ -87,16 +88,21 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 async def worker_loop() -> None:
     # lifespan() performs the initial sync; do not immediately start a second
     # paginated request burst and trip Stellar's account rate limit.
-    last_sync = time.time()
+    last_batch_check = time.monotonic()
     while True:
         try:
-            if time.time() - last_sync >= settings.SYNC_INTERVAL_SECONDS:
-                last_sync = time.time()
+            current = time.monotonic()
+            if not catalogue.catalogue_lock.locked() and (
+                current - catalogue.catalogue_last_attempt >= settings.SYNC_INTERVAL_SECONDS
+                or current - last_batch_check >= catalogue.BATCH_GRACE_SECONDS
+            ):
+                last_batch_check = current
                 # Catalogue pagination must not block order fulfillment polling.
                 spawn(catalogue.sync_catalogue(), "catalogue-sync")
             with util.db_connect() as db:
                 rows = db.execute(
                     "SELECT id FROM orders WHERE status NOT IN ('delivered','failed','canceled') "
+                    "AND (status != 'manual_review' OR (cancel_requested=1 AND cancel_error IS NULL)) "
                     "AND (next_poll_at IS NULL OR next_poll_at <= ?)",
                     (iso(),),
                 ).fetchall()
@@ -207,9 +213,14 @@ async def status() -> dict[str, Any]:
             "fresh": catalogue.catalogue_is_fresh(),
             "selection_model": settings.PLAN_SELECTION_MODEL,
             "top_plan_limit": settings.TOP_PLAN_LIMIT,
+            "incomplete_syncs": catalogue.incomplete_sync_count(),
             **{key: value for key, value in counts.items() if key.startswith("plans_")},
         },
-        "orders": {key: value for key, value in counts.items() if key.startswith("orders_")},
+        "orders": {
+            "max_quantity_per_plan": settings.STELLAR_MAX_QUANTITY_PER_PLAN,
+            "quote_source": "dujiao_sqlite" if settings.DUJIAO_QUOTE_DB_PATH else "signed_request",
+            **{key: value for key, value in counts.items() if key.startswith("orders_")},
+        },
         "queues": {
             **{
                 key: value
@@ -311,8 +322,6 @@ async def create_order(request: Request) -> JSONResponse:
     quantity = _int_field(payload, "quantity")
     if local_sku_id <= 0 or quantity <= 0:
         raise HTTPException(400, "sku_id and quantity are required")
-    if quantity > 10:
-        raise HTTPException(400, "当前上游每个套餐最多采购 10 张")
     downstream = str(payload.get("downstream_order_no") or "").strip() or None
     if not downstream and settings.REQUIRE_DOWNSTREAM_ORDER_NO:
         # Without a downstream number there is no durable idempotency key, and a
@@ -331,26 +340,37 @@ async def create_order(request: Request) -> JSONResponse:
                     "error_message": f"callback_url not accepted: {problem}",
                 },
             )
-    existing = store.find_order_by_downstream(downstream or "")
-    if existing:
+    signed = quotes.signed_quote(payload)
+
+    def replay(existing: dict[str, Any]) -> JSONResponse:
         if existing["plan_id"] != local_sku_id or existing["quantity"] != quantity:
             raise HTTPException(409, "同一订单号不能修改套餐或数量")
+        if signed is not None and existing["quoted_unit_price"] != signed:
+            raise HTTPException(409, "同一订单号不能修改原始报价")
         if existing["status"] == "creating":
             spawn(orders.refresh_order(existing["id"], force=True), f"order-refresh-{existing['id']}")
         return JSONResponse(status_code=200, content=presentation.order_response(existing, include_items=False))
+
+    existing = store.find_order_by_downstream(downstream or "")
+    if existing:
+        return replay(existing)
+    # A lower account limit must not block replays of an existing purchase.
+    if quantity > settings.STELLAR_MAX_QUANTITY_PER_PLAN:
+        raise HTTPException(400, f"当前上游每个套餐最多采购 {settings.STELLAR_MAX_QUANTITY_PER_PLAN} 张")
     async with orders.order_create_lock:
         # Concurrent downstream retries must not create a second reservation.
         existing = store.find_order_by_downstream(downstream or "")
         if existing:
-            if existing["plan_id"] != local_sku_id or existing["quantity"] != quantity:
-                raise HTTPException(409, "同一订单号不能修改套餐或数量")
-            return JSONResponse(status_code=200, content=presentation.order_response(existing, include_items=False))
+            return replay(existing)
         plan = store.get_plan(local_sku_id)
         if not plan or not plan["available"]:
             return JSONResponse(
                 status_code=400,
                 content={"ok": False, "error_code": "sku_unavailable", "error_message": "eSIM plan unavailable"},
             )
+        quote = await asyncio.to_thread(quotes.checkout_price, downstream, local_sku_id, quantity, signed)
+        if Decimal(catalogue.product_price(json.loads(plan["raw_json"]))) > Decimal(quote):
+            raise HTTPException(409, "当前套餐成本超过独角订单原始报价，已停止采购")
         wallet = await wallet_balance.wallet_snapshot(force=True)
         capacity = catalogue.wallet_capacity_for_plan(plan, wallet, catalogue.reserved_wholesale_cost())
         if wallet.get("available_balance") is None:
@@ -372,11 +392,12 @@ async def create_order(request: Request) -> JSONResponse:
                     "error_message": f"批发余额不足，当前该 SKU 最多可购买 {capacity} 件（余额币种：{currency}）",
                 },
             )
-        local_id = orders.create_local_order(plan, quantity, downstream, callback_url)
+        local_id = orders.create_local_order(plan, quantity, downstream, callback_url, quoted_unit_price=quote)
     order = await orders.refresh_order(local_id, force=True)
     if not order:
         raise HTTPException(500, "failed to create local order")
-    if order["status"] == "failed":
+    if order["status"] in {"failed", "canceled"}:
+        refunded = order["status"] == "canceled"
         return JSONResponse(
             status_code=409,
             content={
@@ -384,8 +405,11 @@ async def create_order(request: Request) -> JSONResponse:
                 "order_id": order["id"],
                 "order_no": order["order_no"],
                 "status": "canceled",
-                "error_code": "purchase_failed",
-                "error_message": order.get("last_error") or "Stellar purchase failed",
+                "error_code": "purchase_refunded" if refunded else "purchase_failed",
+                "error_message": "Stellar purchase refunded"
+                if refunded
+                else order.get("last_error") or "Stellar purchase failed",
+                "refunded_amount": order["refunded_amount"],
             },
         )
     return JSONResponse(
@@ -394,7 +418,7 @@ async def create_order(request: Request) -> JSONResponse:
             "ok": True,
             "order_id": order["id"],
             "order_no": order["order_no"],
-            "status": "paid",
+            "status": "manual_review" if order["status"] == "manual_review" else "paid",
             "amount": order["amount"],
             "currency": order["currency"],
         },
@@ -435,8 +459,10 @@ async def stellar_webhook(request: Request) -> dict[str, Any]:
         raise HTTPException(401, "invalid Stellar webhook signature")
     try:
         event = json.loads(raw_body)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise HTTPException(400, "invalid JSON") from exc
+    if not isinstance(event, dict) or not isinstance(event.get("data", {}), dict):
+        raise HTTPException(400, "invalid webhook envelope")
     event_id = str(event.get("id") or request.headers.get("Stellar-Event-Id") or "")
     if not event_id:
         raise HTTPException(400, "missing event id")

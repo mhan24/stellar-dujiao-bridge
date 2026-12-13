@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -51,9 +52,17 @@ async def order_lock(order_id: int) -> AsyncIterator[None]:
             del order_locks[order_id]
 
 
-def create_local_order(plan: dict[str, Any], quantity: int, downstream_order_no: str | None, callback_url: str) -> int:
+def create_local_order(
+    plan: dict[str, Any],
+    quantity: int,
+    downstream_order_no: str | None,
+    callback_url: str,
+    *,
+    quoted_unit_price: str,
+) -> int:
     """Insert the pending order row (status 'creating'); purchasing happens later."""
     raw = json_load(plan["raw_json"], {})
+    unit_cost = f"{min(Decimal(catalogue.product_price(raw)), Decimal(quoted_unit_price)):.2f}"
     order_no = f"STL{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}{uuid.uuid4().hex[:8].upper()}"
     return store.insert_order(
         order_no=order_no,
@@ -65,7 +74,8 @@ def create_local_order(plan: dict[str, Any], quantity: int, downstream_order_no:
         # Without a downstream number the generated order number keeps the key unique.
         idempotency_key=f"dujiao-{downstream_order_no or order_no}",
         currency=str(plan["currency"]),
-        unit_cost=catalogue.product_price(raw),
+        unit_cost=unit_cost,
+        quoted_unit_price=quoted_unit_price,
         plan_snapshot_json=str(plan["raw_json"]),
         created_at=iso(),
     )
@@ -74,6 +84,58 @@ def create_local_order(plan: dict[str, Any], quantity: int, downstream_order_no:
 async def refresh_order(local_id: int, force: bool = False) -> dict[str, Any] | None:
     async with order_lock(local_id):
         return await _refresh_order(local_id, force)
+
+
+def charge_error(order: dict[str, Any], data: dict[str, Any]) -> str | None:
+    """Stellar resolves the final charge after our last price check."""
+    if not order.get("unit_cost"):
+        return None  # Legacy orders without a recorded ceiling.
+    if data.get("currency", order["currency"]) != order["currency"]:
+        return "上游扣款币种与报价不一致"
+    total = data.get("total")
+    cents = data.get("total_cents")
+    if total is None and cents is None:
+        total = data.get("subtotal")
+        cents = data.get("subtotal_cents")
+    if total is None and cents is None:
+        if order.get("quoted_unit_price") and Decimal(order["amount"]) <= 0:
+            return "上游未返回实际采购金额"
+        return None
+    try:
+        amount = Decimal(str(total)) if total is not None else Decimal(str(cents)) / 100
+        if not amount.is_finite() or amount <= 0 or amount != amount.quantize(Decimal("0.01")):
+            return "上游采购金额无效"
+        if cents is not None and (type(cents) is not int or amount * 100 != cents):
+            return "上游采购金额与欧分不一致"
+        if amount > Decimal(order["unit_cost"]) * order["quantity"]:
+            return "上游实际采购金额超过订单报价"
+    except InvalidOperation:
+        return "上游采购金额无效"
+    return None
+
+
+def check_charge(order: dict[str, Any], data: dict[str, Any]) -> bool:
+    for field in ("total", "subtotal"):
+        cents = data.get(f"{field}_cents")
+        if data.get(field) is None and type(cents) is int:
+            data[field] = f"{Decimal(cents) / 100:.2f}"
+    error = charge_error(order, data)
+    if error:
+        # The debit may already have happened. Keep the upstream ID and hold
+        # delivery, even if a webhook or downstream replay arrives later.
+        log.error("Order %s held for review: %s", order["id"], error)
+        queues.update_order(
+            order["id"],
+            status="manual_review",
+            next_poll_at=None,
+            last_error=error,
+            stellar_order_id=order.get("stellar_order_id") or data["id"],
+            amount=str(data.get("total") or data.get("subtotal") or order["amount"]),
+            currency=str(data.get("currency") or order["currency"]),
+            charge_review=1,
+        )
+        return False
+    return True
 
 
 async def validate_purchase(
@@ -85,21 +147,24 @@ async def validate_purchase(
         raise StellarError(503, "套餐校验响应不完整，暂缓采购")
     if not raw.get("available") or not catalogue.is_mainland_china_plan(raw):
         raise StellarError(404, "套餐已停售或目的地发生变化")
-    price = Decimal(catalogue.product_price(raw))
+    try:
+        price = Decimal(catalogue.product_price(raw))
+        days = catalogue.plan_duration_days(raw)
+        megabytes = Decimal(str((raw.get("data") or {}).get("megabytes") or 0))
+    except (ValueError, TypeError, InvalidOperation):
+        raise StellarError(503, "套餐价格、流量或天数无法校验，暂缓采购") from None
     if not price.is_finite() or price <= 0 or str((raw.get("price") or {}).get("currency", "")).upper() != "EUR":
         raise StellarError(503, "套餐价格或币种无法校验，暂缓采购")
     if price > Decimal(expected_cost):
         raise StellarError(422, "套餐采购价已上涨，已停止采购以避免超出原报价")
     old_raw = json_load(plan["raw_json"], {})
     if (
-        Decimal(str((raw.get("data") or {}).get("megabytes") or 0))
-        != Decimal(str((old_raw.get("data") or {}).get("megabytes") or 0))
-        or catalogue.plan_duration_days(raw) != catalogue.plan_duration_days(old_raw)
-        or catalogue.plan_route_label(raw) != catalogue.plan_route_label(old_raw)
-        or catalogue.is_daily_configurable(raw) != catalogue.is_daily_configurable(old_raw)
+        megabytes != Decimal(str((old_raw.get("data") or {}).get("megabytes") or 0))
+        or days != catalogue.plan_duration_days(old_raw)
+        or catalogue.comparable_profile(raw) != catalogue.comparable_profile(old_raw)
     ):
         raise StellarError(422, "套餐规格已变化，已停止采购")
-    if expected_days is not None and catalogue.plan_duration_days(raw) != expected_days:
+    if expected_days is not None and days != expected_days:
         raise StellarError(422, "套餐销售天数已变化，已停止采购")
     wallet = await wallet_balance.wallet_snapshot(force=True)
     balance = wallet.get("available_balance")
@@ -117,12 +182,12 @@ async def _refresh_order(local_id: int, force: bool = False) -> dict[str, Any] |
     if not force and order.get("next_poll_at") and parse_iso(order["next_poll_at"]) > now():
         return order
     if order.get("cancel_requested") and order["status"] != "canceled":
-        if order.get("cancel_error"):
-            queues.update_order(local_id, next_poll_at=iso(now() + timedelta(seconds=300)))
-        else:
+        if not order.get("cancel_error"):
             await _cancel_order(local_id)
         return store.get_order(local_id)
     if order["status"] in {"delivered", "canceled", "failed"}:
+        return order
+    if order.get("charge_review"):
         return order
 
     if not order.get("stellar_order_id"):
@@ -135,7 +200,9 @@ async def _refresh_order(local_id: int, force: bool = False) -> dict[str, Any] |
         try:
             async with order_create_lock:
                 if not order.get("purchase_attempted"):
-                    expected_cost = order.get("unit_cost") or catalogue.product_price(json_load(plan["raw_json"], {}))
+                    if not order.get("quoted_unit_price") or not order.get("unit_cost"):
+                        raise StellarError(422, "缺少下单时的原始采购报价，已停止采购")
+                    expected_cost = order["unit_cost"]
                     own_reservation = Decimal(expected_cost) * order["quantity"]
                     quote_plan = dict(plan, raw_json=order.get("plan_snapshot_json") or plan["raw_json"])
                     await validate_purchase(
@@ -169,6 +236,8 @@ async def _refresh_order(local_id: int, force: bool = False) -> dict[str, Any] |
             data = response.get("data") or {}
             if not data.get("id"):
                 raise StellarError(503, "采购响应缺少订单号，将使用原请求核对")
+            if not check_charge(order, data):
+                return store.get_order(local_id)
             queues.update_order(
                 local_id,
                 stellar_order_id=data.get("id"),
@@ -179,8 +248,9 @@ async def _refresh_order(local_id: int, force: bool = False) -> dict[str, Any] |
                 last_error=None,
             )
         except StellarError as exc:
-            error_code = str((exc.body or {}).get("error", {}).get("code", "")) if isinstance(exc.body, dict) else ""
-            permanent = exc.status_code in {400, 402, 403, 404, 422} or (
+            error = exc.body.get("error") if isinstance(exc.body, dict) else None
+            error_code = error.get("code") if isinstance(error, dict) else None
+            permanent = exc.status_code in {400, 402, 403, 404, 413, 415, 422} or (
                 exc.status_code == 409 and error_code in {"idempotency_conflict", "idempotency_key_conflict"}
             )
             if permanent:
@@ -190,7 +260,7 @@ async def _refresh_order(local_id: int, force: bool = False) -> dict[str, Any] |
                     local_id,
                     status="creating",
                     last_error=exc.message,
-                    next_poll_at=iso(now() + timedelta(seconds=30)),
+                    next_poll_at=iso(now() + timedelta(seconds=exc.retry_after or 30)),
                 )
             return store.get_order(local_id)
         order = store.get_order(local_id)
@@ -205,15 +275,18 @@ async def _refresh_order(local_id: int, force: bool = False) -> dict[str, Any] |
             local_id,
             poll_attempts=attempts,
             last_error=exc.message,
-            next_poll_at=iso(now() + timedelta(seconds=30)),
+            next_poll_at=iso(now() + timedelta(seconds=exc.retry_after or 30)),
         )
         return store.get_order(local_id)
 
     data = response.get("data") or {}
     stellar_status = str(data.get("status") or data.get("order_status") or "processing")
+    if stellar_status not in {"refunded", "failed"} and not check_charge(order, data):
+        return store.get_order(local_id)
     new_status = presentation.status_for_dujiao(stellar_status)
-    if stellar_status in {"fulfilled", "vpn_failed"}:
-        for esim in data.get("esims") or []:
+    esims = data.get("esims") or []
+    if stellar_status in {"fulfilled", "vpn_failed"} and presentation.valid_esim_list(esims, order["quantity"]):
+        for esim in esims:
             if (
                 esim.get("status") == "fulfilled"
                 and esim.get("sim_id")
@@ -227,24 +300,28 @@ async def _refresh_order(local_id: int, force: bool = False) -> dict[str, Any] |
                     detail = (await stellar.get_esim(str(esim["sim_id"]))).get("data") or {}
                 except StellarError as exc:
                     queues.update_order(
-                        local_id, last_error=exc.message, next_poll_at=iso(now() + timedelta(seconds=30))
+                        local_id,
+                        last_error=exc.message,
+                        next_poll_at=iso(now() + timedelta(seconds=exc.retry_after or 30)),
                     )
                     return store.get_order(local_id)
+                if str(detail.get("sim_id", esim["sim_id"])) != str(esim["sim_id"]):
+                    break
                 esim.update({key: detail[key] for key in ("customer_link", "installation", "vpn") if key in detail})
         fulfillment = presentation.fulfillment_from_stellar(data, order["quantity"])
-        if stellar_status == "vpn_failed":
-            new_status = "delivered" if fulfillment else "manual_review"
     else:
         fulfillment = None
-    if new_status == "delivered" and fulfillment is None:
-        new_status = "fulfilling"
+    if stellar_status in {"fulfilled", "vpn_failed"}:
+        new_status = "delivered" if fulfillment else "manual_review"
+    amount = str(data.get("total") or data.get("subtotal") or order["amount"])
     attempts = int(order.get("poll_attempts") or 0) + 1
     age = (now() - parse_iso(order["created_at"])).total_seconds()
     interval = 300 if new_status == "manual_review" else 5 if age <= 60 else 15 if age <= 300 else 30
     queues.update_order(
         local_id,
         status=new_status,
-        amount=str(data.get("total") or data.get("subtotal") or order["amount"]),
+        amount=amount,
+        refunded_amount=amount if stellar_status == "refunded" else order["refunded_amount"],
         currency=str(data.get("currency") or order["currency"]),
         fulfillment_json=json.dumps(fulfillment, ensure_ascii=False) if fulfillment else None,
         poll_attempts=attempts,
@@ -274,7 +351,10 @@ def cancel_response(order: dict[str, Any] | None, status_code: int = 200, messag
         body.update(
             error_code="cancellation_pending" if status_code >= 500 else "cancel_not_allowed", error_message=message
         )
-    return JSONResponse(status_code=status_code, content=body)
+    headers = {}
+    if status_code == 503 and order.get("next_poll_at"):
+        headers["Retry-After"] = str(max(1, math.ceil((parse_iso(order["next_poll_at"]) - now()).total_seconds())))
+    return JSONResponse(status_code=status_code, content=body, headers=headers)
 
 
 def save_cancel_results(order_id: int, results: dict[str, Any]) -> Decimal:
@@ -282,7 +362,7 @@ def save_cancel_results(order_id: int, results: dict[str, Any]) -> Decimal:
         (
             Decimal(str(result.get("refund_amount_cents") or 0)) / 100
             for result in results.values()
-            if result.get("refunded")
+            if result.get("refunded") is True
         ),
         Decimal(0),
     )
@@ -296,6 +376,13 @@ async def _cancel_order(order_id: int) -> JSONResponse:
         return JSONResponse(status_code=404, content={"ok": False, "error_code": "order_not_found"})
     if order["status"] == "canceled":
         return cancel_response(order)
+    if (
+        order.get("cancel_requested")
+        and order.get("next_poll_at")
+        and not order.get("cancel_error")
+        and parse_iso(order["next_poll_at"]) > now()
+    ):
+        return cancel_response(order, 503, order.get("last_error") or "稍后继续核对退款")
     queues.update_order(order_id, cancel_requested=1)
     if not order.get("stellar_order_id"):
         if order.get("purchase_attempted"):
@@ -305,7 +392,7 @@ async def _cancel_order(order_id: int) -> JSONResponse:
                 status="manual_review",
                 last_error=message,
                 cancel_error=message,
-                next_poll_at=iso(now() + timedelta(seconds=300)),
+                next_poll_at=None,
             )
             return cancel_response(store.get_order(order_id), 409, message)
         queues.update_order(order_id, status="canceled", next_poll_at=None)
@@ -313,7 +400,7 @@ async def _cancel_order(order_id: int) -> JSONResponse:
     results = json_load(order.get("cancel_results_json"), {})
 
     def completed(result: dict[str, Any]) -> bool:
-        return bool(result.get("provider_cancelled") and result.get("refunded"))
+        return result.get("provider_cancelled") is True and result.get("refunded") is True
 
     if len([result for result in results.values() if completed(result)]) == order["quantity"]:
         queues.update_order(order_id, status="canceled", fulfillment_json=None, next_poll_at=None, cancel_error=None)
@@ -321,7 +408,7 @@ async def _cancel_order(order_id: int) -> JSONResponse:
     try:
         detail = await stellar.get_order(order["stellar_order_id"])
         data = detail.get("data") or {}
-        if data.get("status") == "refunded":
+        if (data.get("status") or data.get("order_status")) == "refunded":
             queues.update_order(
                 order_id,
                 status="canceled",
@@ -332,13 +419,15 @@ async def _cancel_order(order_id: int) -> JSONResponse:
             )
             return cancel_response(store.get_order(order_id))
         esims = data.get("esims") or []
-        if len(esims) != order["quantity"] or any(not item.get("sim_id") for item in esims):
+        if not presentation.valid_esim_list(esims, order["quantity"]) or not results.keys() <= {
+            str(item["sim_id"]) for item in esims
+        }:
             raise StellarError(503, "上游尚未返回完整 eSIM 列表，稍后继续取消")
         for item in esims:
             sim_id = str(item["sim_id"])
             if completed(results.get(sim_id, {})):
                 continue
-            if item.get("status") != "fulfilled":
+            if item.get("status") != "fulfilled" and not results.get(sim_id, {}).get("provider_cancelled"):
                 raise StellarError(503, "eSIM 尚未交付，稍后继续取消")
             failure = None
             try:
@@ -348,9 +437,17 @@ async def _cancel_order(order_id: int) -> JSONResponse:
                 response = exc.body if isinstance(exc.body, dict) else {}
             result = response.get("data") or {}
             if result:
+                if str(result.get("sim_id", sim_id)) != sim_id:
+                    raise StellarError(503, "上游退款卡号不匹配，需要核对")
+                if not isinstance(result.get("refunded"), bool) or not isinstance(
+                    result.get("provider_cancelled"), bool
+                ):
+                    if failure:
+                        raise failure
+                    raise StellarError(503, "取消退款状态无法确认，需要核对")
                 if result.get("currency") != order["currency"]:
                     raise StellarError(503, "取消退款币种无法确认，需要核对")
-                if result.get("refunded"):
+                if result.get("refunded") is True:
                     try:
                         cents = Decimal(str(result.get("refund_amount_cents")))
                         valid_cents = cents.is_finite() and cents >= 0 and cents == cents.to_integral_value()
@@ -360,7 +457,15 @@ async def _cancel_order(order_id: int) -> JSONResponse:
                         raise StellarError(503, "退款金额尚未确认，需要继续核对")
                 results[sim_id] = {
                     key: result.get(key)
-                    for key in ("provider_cancelled", "refunded", "refund_amount_cents", "currency")
+                    for key in (
+                        "provider_cancelled",
+                        "refunded",
+                        "refund_amount_cents",
+                        "currency",
+                        "vpn_adjustment_pending",
+                        "refunded_at",
+                        "cancellation_status",
+                    )
                 }
                 save_cancel_results(order_id, results)
             if not completed(results.get(sim_id, {})):
@@ -377,6 +482,6 @@ async def _cancel_order(order_id: int) -> JSONResponse:
             status="manual_review",
             last_error=message,
             cancel_error=message if permanent else None,
-            next_poll_at=iso(now() + timedelta(seconds=300 if permanent else 60)),
+            next_poll_at=None if permanent else iso(now() + timedelta(seconds=exc.retry_after or 60)),
         )
         return cancel_response(store.get_order(order_id), 409 if permanent else 503, message)

@@ -8,6 +8,12 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
+*.egg-info/
+.DS_Store
+*.env
+*.tar.gz
+*.db.*
 *.db
 *.db-*
 *.sqlite3

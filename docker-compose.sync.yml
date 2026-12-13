@@ -1,0 +1,16 @@
+# Linux host networking allows the same loopback Redis address used by Dujiao.
+services:
+  minute-sync:
+    build: ./ops/minute-sync
+    restart: unless-stopped
+    network_mode: ${MINUTE_SYNC_NETWORK_MODE:-host}
+    env_file:
+      - ${MINUTE_SYNC_ENV_FILE:-./ops/minute-sync/minute-sync.env}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"

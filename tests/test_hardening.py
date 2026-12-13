@@ -148,7 +148,10 @@ class OrderRequestTests(unittest.IsolatedAsyncioTestCase):
         await self.reject(self.Request(payload={"sku_id": "abc", "quantity": 1}))
         await self.reject(self.Request(payload={"sku_id": 1}))
         await self.reject(self.Request(payload={"sku_id": 0, "quantity": 1}))
-        await self.reject(self.Request(payload={"sku_id": 1, "quantity": 11, "downstream_order_no": "down-1"}))
+        for quantity in (True, 1.5, settings.STELLAR_MAX_QUANTITY_PER_PLAN + 1):
+            await self.reject(
+                self.Request(payload={"sku_id": 1, "quantity": quantity, "downstream_order_no": "down-1"})
+            )
 
     async def test_missing_downstream_order_no_is_rejected(self):
         error = await self.reject(self.Request(payload={"sku_id": 1, "quantity": 1}))
@@ -467,6 +470,8 @@ class OrderRoutingTests(unittest.IsolatedAsyncioTestCase):
             "sku_id": self.plan["id"],
             "quantity": 1,
             "downstream_order_no": "down-1",
+            "quoted_unit_price": "10.00",
+            "quote_currency": "EUR",
             "callback_url": "https://merchant.test/callback",
         }
         body.update(overrides)
@@ -499,6 +504,55 @@ class OrderRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["callback_url"], "https://merchant.test/callback")
         self.assertEqual(row["unit_cost"], "10.00")
         self.assertEqual(row["stellar_order_id"], "up-1")
+
+    async def test_account_limit_caps_stock_and_new_orders_but_preserves_replays(self):
+        wallet = dict(self.wallet, available_balance=Decimal("1000"))
+        with (
+            patch.object(settings, "STELLAR_MAX_QUANTITY_PER_PLAN", 20),
+            patch.object(wallet_balance, "wallet_snapshot", AsyncMock(return_value=wallet)),
+            patch.object(stellar_client.stellar, "get_plan", AsyncMock(return_value={"data": self.raw})),
+            patch.object(
+                stellar_client.stellar,
+                "request",
+                AsyncMock(
+                    side_effect=[{"data": {"id": "up-20", "total": "200.00"}}, {"data": {"status": "processing"}}]
+                ),
+            ) as request,
+        ):
+            self.assertEqual((await api.products())["items"][0]["skus"][0]["stock_quantity"], 20)
+            first = await api.create_order(self.payload(quantity=20))
+            self.assertEqual(first.status_code, 200)
+            with patch.object(settings, "STELLAR_MAX_QUANTITY_PER_PLAN", 10):
+                replay = await api.create_order(self.payload(quantity=20))
+                self.assertEqual(json.loads(replay.body)["order_id"], json.loads(first.body)["order_id"])
+                self.assertEqual((await api.products())["items"][0]["skus"][0]["stock_quantity"], 10)
+                with self.assertRaises(HTTPException) as caught:
+                    await api.create_order(self.payload(quantity=11, downstream_order_no="new"))
+                self.assertEqual(caught.exception.status_code, 400)
+        self.assertEqual(request.await_count, 2)
+        self.assertEqual(
+            request.await_args_list[0].kwargs["payload"], {"plans": [{"plan_id": self.raw["id"], "quantity": 20}]}
+        )
+
+    async def test_immediately_refunded_order_is_never_reported_as_paid(self):
+        with (
+            patch.object(wallet_balance, "wallet_snapshot", AsyncMock(return_value=self.wallet)),
+            patch.object(stellar_client.stellar, "get_plan", AsyncMock(return_value={"data": self.raw})),
+            patch.object(
+                stellar_client.stellar,
+                "create_order",
+                AsyncMock(return_value={"data": {"id": "up-1", "total": "10.00"}}),
+            ) as create,
+            patch.object(stellar_client.stellar, "get_order", AsyncMock(return_value={"data": {"status": "refunded"}})),
+        ):
+            first = await api.create_order(self.payload())
+            replay = await api.create_order(self.payload())
+        self.assertEqual(first.status_code, 409)
+        for response in (first, replay):
+            body = json.loads(response.body)
+            self.assertEqual(body["status"], "canceled")
+            self.assertEqual(body["refunded_amount"], "10.00")
+        create.assert_awaited_once()
 
     async def test_ping_reports_wallet_balance(self):
         with patch.object(
@@ -639,6 +693,18 @@ class ProtocolAndEventTests(unittest.IsolatedAsyncioTestCase):
             self.queue_event({"id": "e4", "type": "esim.failed", "data": {"sim_id": "SIM-unknown"}})
             await queues.process_webhook_events()
         self.assertEqual([call.args[0] for call in refresh.await_args_list], in_flight)
+
+    async def test_usage_events_do_not_sweep_purchases_but_vpn_delivery_refreshes_order(self):
+        order_id = self.order(stellar_id="up-3")
+        self.queue_event({"id": "u1", "type": "esim.usage.threshold", "data": {"sim_id": "0123456789012345"}})
+        self.queue_event({"id": "v1", "type": "vpn.failed", "data": {"order_id": "up-3"}})
+        with (
+            patch.object(orders, "refresh_order", AsyncMock(return_value={})) as refresh,
+            patch.object(store, "in_flight_order_ids") as sweep,
+        ):
+            await queues.process_webhook_events()
+        refresh.assert_awaited_once_with(order_id, force=True)
+        sweep.assert_not_called()
 
     async def test_order_events_still_refresh_by_order_id(self):
         order_id = self.order(stellar_id="up-3")

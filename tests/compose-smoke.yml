@@ -1,0 +1,31 @@
+# Test-only overlay. Only disposable named volumes, no real credentials or host Redis.
+services:
+  quote-init:
+    volumes: !override
+      - test-shop:/shop
+      - quote-backups:/backups
+  sku-sort:
+    volumes: !override
+      - test-shop:/shop
+  stellar-dujiao-bridge:
+    volumes: !override
+      - test-shop:/dujiao-readonly:ro
+      - bridge-data:/data
+    ports: !reset []
+    env_file: !reset []
+    environment:
+      STELLAR_BASE_URL: http://127.0.0.1:1/
+    network_mode: none
+    healthcheck:
+      interval: 2s
+  minute-sync:
+    env_file: !reset []
+    environment:
+      REDIS_ADDR: test-redis:6379
+      REDIS_DB: 1
+    network_mode: !reset null
+    depends_on: [test-redis]
+  test-redis:
+    image: redis:7-alpine
+volumes:
+  test-shop:
