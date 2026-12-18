@@ -20,6 +20,9 @@ jobs:
       - name: Locked requirements match pyproject.toml
         run: |
           pip install uv
+          # Seed the output with the lock so uv keeps its pins: this checks the
+          # lock still satisfies pyproject.toml, not that it is the newest release.
+          cp requirements.txt /tmp/requirements.txt
           uv pip compile pyproject.toml -o /tmp/requirements.txt --python-version 3.12 --universal --no-header --quiet
           diff -u requirements.txt /tmp/requirements.txt
       - name: Lint
