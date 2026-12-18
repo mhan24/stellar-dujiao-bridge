@@ -110,6 +110,8 @@ Compose 将 `127.0.0.1:8091` 转发到容器的 `8080`，用 Caddy／Nginx 将�
 
 测试连接后，在商品映射中同步商品。桥接返回上游成本价，最终零售价由独角的连接规则决定。
 
+已按 Dujiao-Next v1.6.2 核对协议。桥接声明支持按分类拉取商品（`product_category_filter`），并回传请求的 `category_id`；所有商品都在分类 1 下，请求其他分类时返回空列表。首次目录同步完成前，商品列表和商品详情返回 503 `catalogue_not_ready`，不会返回“完整的空列表”或 `product_not_found`，以免独角全量同步把已映射商品标成上游已删除。
+
 ## 配置项
 
 | 环境变量 | 默认值 | 用途 |
@@ -222,9 +224,9 @@ Compose 将 `127.0.0.1:8091` 转发到容器的 `8080`，用 Caddy／Nginx 将�
 |---|---|---|
 | GET | `/health` | 进程健康检查 |
 | POST | `/api/v1/upstream/ping` | 连接检查、余额与检查时间 |
-| GET | `/api/v1/upstream/categories` | 分类 |
-| GET | `/api/v1/upstream/status` | 运行状态：目录年龄与套餐数、订单积压、队列积压与死信、钱包缓存；不访问上游 |
-| GET | `/api/v1/upstream/products` | 商品列表，支持 `include_inactive=true` |
+| GET | `/api/v1/upstream/categories` | 分类，声明 `product_category_filter` |
+| GET | `/api/v1/upstream/status` | 运行状态：目录年龄与套餐数、订单积压、报价触发器（`orders.quote_trigger_installed`）、队列积压与死信、钱包缓存；不访问上游 |
+| GET | `/api/v1/upstream/products` | 商品列表，支持 `include_inactive=true` 和 `category_id`；目录未就绪时返回 503 |
 | GET | `/api/v1/upstream/products/{product_id}` | 商品详情 |
 | POST | `/api/v1/upstream/orders` | 创建／查询幂等订单；默认要求 `downstream_order_no`，新采购要求可信报价，传入的 `callback_url` 限公网 HTTPS |
 | GET | `/api/v1/upstream/orders/{order_id}` | 查询订单及交付 |
@@ -290,6 +292,7 @@ PY
 | 已采购但没有发货 | 上游数量及安装信息是否完整、订单状态、`callback_outbox` 中 `delivered_at` 与 `failed_at` 为空的记录 |
 | 交付通知一直未送达 | `callback_outbox.failed_at` 非空即为已放弃（默认 20 次后），结合 `last_error`、下游回调地址与证书排查后按需重发 |
 | 取消停在人工审核 | `cancel_error`、单卡取消／退款记录、上游实际订单及钱包流水 |
+| 新订单全部报 503“报价触发器缺失” | 独角升级重建了 `order_items`，触发器随表删除；`/status` 的 `orders.quote_trigger_installed` 为 `false`。重新运行 `quote-init`，触发器缺失期间创建的订单没有报价，需人工处理 |
 | SKU 顺序错误 | 自动排序 timer、配置的商品 ID 与数据库路径，以及独角 `sort_order` 展示方向 |
 
 数据库迁移按 `PRAGMA user_version` 顺序执行、每步幂等，旧库（`user_version=0`）启动时原地升级并回填缺失字段；新增字段只需在 `app/util.py` 追加一个迁移步骤。持久化表包括 `plans`、`orders`、`bridge_state`、`catalogue_batches`、`webhook_events` 和 `callback_outbox`，轮询、队列与排序热路径均有索引（`idx_orders_poll`、`idx_orders_stellar`、`idx_outbox_due`、`idx_webhook_due` 等），启动时幂等创建。日志保留供应商错误的 `X-Request-ID` 以便支持人员查询。`callback_outbox` 与 `webhook_events` 在有界重试后进入死信（`failed_at`），已结束记录按 `QUEUE_RETENTION_DAYS`（默认 30 天）由后台每小时清理一次，无需手工维护；死信记录同样按此期限删除，需长期留存的应在清理前导出。修改订单或删除幂等记录前必须先核对供应商账务。
