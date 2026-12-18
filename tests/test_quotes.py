@@ -155,6 +155,17 @@ class CheckoutTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(err.exception.status_code, 503)
         self.create.assert_not_awaited()
 
+    async def test_dropped_trigger_pauses_purchases_and_shows_in_status(self):
+        self.assertTrue((await api.status())["orders"]["quote_trigger_installed"])
+        self.db.execute("DROP TRIGGER stellar_capture_order_quote")
+        self.db.commit()
+        self.assertFalse((await api.status())["orders"]["quote_trigger_installed"])
+        with self.assertLogs("app.quotes", "ERROR"), self.assertRaises(HTTPException) as err:
+            await self.buy()
+        self.assertEqual(err.exception.status_code, 503)
+        self.assertIn("quote-init", err.exception.detail)
+        self.create.assert_not_awaited()
+
     async def test_signed_quote_required_if_no_database(self):
         with patch.object(settings, "DUJIAO_QUOTE_DB_PATH", ""):
             with self.assertRaises(HTTPException):

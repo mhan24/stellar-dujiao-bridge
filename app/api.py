@@ -219,6 +219,7 @@ async def status() -> dict[str, Any]:
         "orders": {
             "max_quantity_per_plan": settings.STELLAR_MAX_QUANTITY_PER_PLAN,
             "quote_source": "dujiao_sqlite" if settings.DUJIAO_QUOTE_DB_PATH else "signed_request",
+            "quote_trigger_installed": await asyncio.to_thread(quotes.trigger_installed),
             **{key: value for key, value in counts.items() if key.startswith("orders_")},
         },
         "queues": {
@@ -247,7 +248,7 @@ async def categories() -> dict[str, Any]:
         "ok": True,
         "categories": [
             {
-                "id": 1,
+                "id": presentation.ESIM_CATEGORY_ID,
                 "parent_id": 0,
                 "slug": "esim",
                 "name": {"zh-CN": "eSIM", "en": "eSIM"},
@@ -255,14 +256,38 @@ async def categories() -> dict[str, Any]:
                 "sort_order": 100,
             }
         ],
+        # Dujiao 1.6+ may then pass category_id to products and expects it echoed.
+        "product_category_filter": True,
     }
 
 
+def catalogue_not_ready() -> JSONResponse:
+    # Never answer "complete and empty": Dujiao's full sync would mark the
+    # mapped product as deleted upstream. A 503 keeps the mapping untouched.
+    return JSONResponse(
+        status_code=503,
+        content={"ok": False, "error_code": "catalogue_not_ready", "error_message": "catalogue not loaded yet"},
+    )
+
+
 @app.get("/api/v1/upstream/products", dependencies=[Depends(require_dujiao)])
-async def products(page: int = 1, page_size: int = 20, include_inactive: bool = False) -> dict[str, Any]:
+async def products(page: int = 1, page_size: int = 20, include_inactive: bool = False, category_id: int = 0) -> Any:
     page = max(1, page)
     page_size = min(100, max(1, page_size))
+    echo: dict[str, Any] = {"category_id": category_id} if category_id else {}
+    if category_id and category_id != presentation.ESIM_CATEGORY_ID:
+        return {
+            "ok": True,
+            "items": [],
+            "total": 0,
+            "includes_inactive": include_inactive,
+            "page": page,
+            "page_size": page_size,
+            **echo,
+        }
     plans = presentation.available_plan_rows()
+    if not plans:
+        return catalogue_not_ready()
     wallet = await catalogue.product_wallet_snapshot()
     reserved_cost = catalogue.reserved_wholesale_cost()
     visible = bool(plans) and (include_inactive or any(bool(plan["available"]) for plan in plans))
@@ -278,6 +303,7 @@ async def products(page: int = 1, page_size: int = 20, include_inactive: bool = 
         "includes_inactive": include_inactive,
         "page": page,
         "page_size": page_size,
+        **echo,
     }
 
 
@@ -293,10 +319,8 @@ async def product(product_id: int) -> Any:
                     plans, wallet, catalogue.reserved_wholesale_cost(), wallet.get("catalogue_fresh")
                 ),
             }
-        return JSONResponse(
-            status_code=404,
-            content={"ok": False, "error_code": "product_not_found", "error_message": "product not found"},
-        )
+        # product_not_found would make Dujiao mark the mapping deleted.
+        return catalogue_not_ready()
     plan = store.get_plan(product_id)
     if not plan or not plan["available"]:
         return JSONResponse(

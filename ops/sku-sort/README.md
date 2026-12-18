@@ -54,4 +54,4 @@ DROP TRIGGER IF EXISTS bridge_sku_price_sort_107_update;
 DROP TRIGGER IF EXISTS bridge_sku_price_sort_107_delete;
 ```
 
-触发器只监听价格、商品归属、上下架与删除字段，更新 `sort_order` 不会递归触发自身。只影响配置的商品；更换商品 ID 后需要显式清理旧商品的触发器。独角升级若重建 SKU 表可能移除触发器，应重新安装并验证页面顺序，timer 在此期间仍可兜底。
+触发器只监听价格、商品归属、上下架与删除字段，更新 `sort_order` 不会递归触发自身。只影响配置的商品；更换商品 ID 后需要显式清理旧商品的触发器。独角升级若重建 SKU 表可能移除触发器。Docker 容器（`--install-triggers --watch`）每 15 秒检查一次，缺少时自动重装并打印日志；宿主机 timer 方式只做排序兜底，需手动重新执行 `--install-triggers` 并核对页面顺序。

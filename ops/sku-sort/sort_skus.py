@@ -45,6 +45,28 @@ def sort_skus(db_path: str, product_id: int) -> int:
         db.close()
 
 
+TRIGGER_SUFFIXES = ("insert", "update", "delete")
+
+
+def trigger_names(product_id: int) -> list[str]:
+    return [f"bridge_sku_price_sort_{int(product_id)}_{suffix}" for suffix in TRIGGER_SUFFIXES]
+
+
+def triggers_installed(db_path: str, product_id: int) -> bool:
+    """A Dujiao upgrade that rebuilds product_skus silently drops these triggers."""
+    uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+    db = sqlite3.connect(uri, uri=True, timeout=10)
+    try:
+        names = trigger_names(product_id)
+        found = db.execute(
+            f"SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name IN ({','.join('?' * len(names))})",
+            names,
+        ).fetchone()[0]
+        return found == len(names)
+    finally:
+        db.close()
+
+
 def install_sort_triggers(db_path: str, product_id: int) -> None:
     """Reorder in the native write transaction; the timer remains a repair fallback."""
     if product_id <= 0:
@@ -92,6 +114,9 @@ if __name__ == "__main__":
         install_sort_triggers(db_path, product_id)
         print("Installed transaction-level SKU sorting triggers", flush=True)
     while True:
+        if args.install_triggers and args.watch and not triggers_installed(db_path, product_id):
+            install_sort_triggers(db_path, product_id)
+            print("SKU sorting triggers were missing (Dujiao schema rebuild?); reinstalled", flush=True)
         count = sort_skus(db_path, product_id)
         if count:
             print(f"Updated sort_order for {count} active SKUs", flush=True)

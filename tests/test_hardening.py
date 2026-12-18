@@ -477,6 +477,29 @@ class OrderRoutingTests(unittest.IsolatedAsyncioTestCase):
         body.update(overrides)
         return self.Request(body)
 
+    async def test_category_filter_is_advertised_and_echoed(self):
+        self.assertTrue((await api.categories())["product_category_filter"])
+        with patch.object(wallet_balance, "wallet_snapshot", AsyncMock(return_value=self.wallet)):
+            same = await api.products(include_inactive=True, category_id=presentation.ESIM_CATEGORY_ID)
+            other = await api.products(include_inactive=True, category_id=99)
+            unfiltered = await api.products(include_inactive=True)
+        self.assertEqual((same["total"], same["category_id"]), (1, presentation.ESIM_CATEGORY_ID))
+        self.assertEqual((other["total"], other["items"], other["category_id"]), (0, [], 99))
+        self.assertEqual(unfiltered["total"], 1)
+        self.assertNotIn("category_id", unfiltered)
+
+    async def test_empty_catalogue_is_not_reported_as_deleted_products(self):
+        # Dujiao marks mappings deleted on a complete empty listing or product_not_found.
+        with util.db_connect() as db:
+            db.execute("DELETE FROM plans")
+        with patch.object(wallet_balance, "wallet_snapshot", AsyncMock(return_value=self.wallet)) as wallet:
+            listing = await api.products(include_inactive=True)
+            detail = await api.product(settings.PRODUCT_BUNDLE_ID)
+        wallet.assert_not_awaited()
+        for response in (listing, detail):
+            self.assertEqual(response.status_code, 503)
+            self.assertEqual(json.loads(response.body)["error_code"], "catalogue_not_ready")
+
     async def test_order_is_created_once_and_locks_are_released(self):
         with (
             patch.object(wallet_balance, "wallet_snapshot", AsyncMock(return_value=self.wallet)),

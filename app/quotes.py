@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import sqlite3
 from contextlib import closing
@@ -13,6 +14,16 @@ from fastapi import HTTPException
 
 from . import settings
 
+log = logging.getLogger(__name__)
+
+
+TRIGGER_NAME = "stellar_capture_order_quote"
+TRIGGER_MISSING = "Missing Dujiao order quote trigger. Run the quote-init service."
+
+
+def _has_trigger(db: sqlite3.Connection) -> bool:
+    return bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?", (TRIGGER_NAME,)).fetchone())
+
 
 def verify_source() -> None:
     """Fail startup if the configured checkout volume or trigger is missing."""
@@ -21,10 +32,20 @@ def verify_source() -> None:
     uri = Path(settings.DUJIAO_QUOTE_DB_PATH).resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
         db.execute("SELECT sku_id, quantity, unit_eur FROM stellar_order_quotes LIMIT 0")
-        if not db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='stellar_capture_order_quote'"
-        ).fetchone():
-            raise RuntimeError("Missing Dujiao order quote trigger. Run the quote-init service.")
+        if not _has_trigger(db):
+            raise RuntimeError(TRIGGER_MISSING)
+
+
+def trigger_installed() -> bool | None:
+    """Report the quote trigger for /status; None when no checkout database is used or it is unreadable."""
+    if not settings.DUJIAO_QUOTE_DB_PATH:
+        return None
+    try:
+        uri = Path(settings.DUJIAO_QUOTE_DB_PATH).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
+            return _has_trigger(db)
+    except (OSError, sqlite3.Error):
+        return None
 
 
 def unit_price(value: Any) -> str:
@@ -53,6 +74,11 @@ def checkout_price(order_no: str | None, sku_id: int, quantity: int, signed: str
     try:
         uri = Path(settings.DUJIAO_QUOTE_DB_PATH).resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
+            # A Dujiao upgrade that rebuilds order_items drops the trigger. Say so
+            # instead of reporting every new order as an unmatched quote.
+            if not _has_trigger(db):
+                log.error(TRIGGER_MISSING)
+                raise HTTPException(503, "独角报价触发器缺失，请重新运行 quote-init，已暂停采购")
             rows = db.execute(
                 """SELECT q.sku_id, q.quantity, q.unit_eur
                    FROM orders o JOIN stellar_order_quotes q ON q.order_id=o.id

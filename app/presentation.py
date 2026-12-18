@@ -10,6 +10,9 @@ from typing import Any
 from . import catalogue, settings, store
 from .util import db_connect, iso, json_load
 
+# The bridge exposes one Dujiao category; every product belongs to it.
+ESIM_CATEGORY_ID = 1
+
 
 def stock_status_for_quantity(quantity: int) -> str:
     if quantity <= 0:
@@ -147,7 +150,7 @@ def product_from_plan(plan: dict[str, Any], stock_quantity: int | None = None) -
         "fulfillment_type": "auto",
         "manual_form_schema": None,
         "is_active": bool(plan["available"]),
-        "category_id": 1,
+        "category_id": ESIM_CATEGORY_ID,
         "skus": [sku],
         "created_at": plan["updated_at"],
         "updated_at": plan["updated_at"],
@@ -210,7 +213,7 @@ def product_bundle(
         "fulfillment_type": "auto",
         "manual_form_schema": None,
         "is_active": any(bool(plan["available"]) for plan in plans),
-        "category_id": 1,
+        "category_id": ESIM_CATEGORY_ID,
         "skus": skus,
         "created_at": min(str(plan["updated_at"] or "") for plan in plans),
         "updated_at": updated_at,

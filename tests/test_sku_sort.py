@@ -53,6 +53,22 @@ class SkuSortTests(unittest.TestCase):
                     [(1,), (2,), (3,)],
                 )
 
+    def test_missing_triggers_are_detected_for_reinstall(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "shop.db")
+            with sqlite3.connect(path) as db:
+                db.execute(
+                    "CREATE TABLE product_skus (id INTEGER PRIMARY KEY, product_id INTEGER, price_amount NUMERIC, sort_order INTEGER, is_active INTEGER, deleted_at TEXT)"
+                )
+            self.assertFalse(module.triggers_installed(path, 107))
+            module.install_sort_triggers(path, 107)
+            self.assertTrue(module.triggers_installed(path, 107))
+            self.assertFalse(module.triggers_installed(path, 108))
+            with sqlite3.connect(path) as db:
+                # SQLite drops triggers with the table, as a schema rebuild does.
+                db.execute("DROP TRIGGER bridge_sku_price_sort_107_update")
+            self.assertFalse(module.triggers_installed(path, 107))
+
     def test_native_sync_writes_are_sorted_immediately_and_rollback_together(self):
         with tempfile.TemporaryDirectory() as directory:
             path = str(Path(directory) / "shop.db")
