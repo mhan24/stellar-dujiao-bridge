@@ -39,7 +39,7 @@ RAW_PLAN = {
     "sku": "S",
     "name": "China 10GB 30Days",
     "destination": "China",
-    "coverage": {"codes": ["CN"]},
+    "coverage": {"codes": ["CN"], "breakout_ip_country_code": "SG"},
     "available": True,
     "data": {"megabytes": 10240},
     "validity_days": 30,

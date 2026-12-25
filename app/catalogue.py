@@ -134,6 +134,16 @@ def plan_route_code(raw: dict[str, Any]) -> str:
     return "SG" if "nonhkip" in marker else "HK"
 
 
+def deactivate_cached_hk_plans() -> None:
+    """Retire HK exits from older selections before serving the cached catalogue."""
+    with db_connect() as db:
+        rows = db.execute("SELECT id, raw_json FROM plans WHERE available = 1").fetchall()
+        db.executemany(
+            "UPDATE plans SET available = 0 WHERE id = ?",
+            [(row["id"],) for row in rows if plan_route_code(json_load(row["raw_json"], {})) == "HK"],
+        )
+
+
 def plan_route_label(raw: dict[str, Any], language: str = "zh-CN") -> str:
     route = plan_route_code(raw)
     if route not in {"HK", "SG"}:
@@ -217,17 +227,24 @@ def plan_rank_key(plan: dict[str, Any]) -> tuple[Decimal, Decimal, int, str, str
     )
 
 
-def ranked_mainland_plans(plans: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Remove duplicates and inferior offers before applying any SKU limit."""
+def ranked_mainland_plans(
+    plans: list[dict[str, Any]], spendable_balance: Decimal | None = None
+) -> list[dict[str, Any]]:
+    """Filter by budget before a larger, unaffordable offer can displace a smaller one."""
     candidates = []
     for plan in plans:
         if not plan.get("available") or not plan.get("id") or not is_mainland_china_plan(plan):
             continue
+        if plan_route_code(plan) == "HK":
+            continue
         if str((plan.get("price") or {}).get("currency") or "").upper() != "EUR":
             continue
         unit_price = plan_price_per_gb(plan)
-        if unit_price.is_finite() and unit_price > 0 and allowance_mb(plan) >= MIN_ALLOWANCE_MB:
-            candidates.append(plan)
+        if not unit_price.is_finite() or unit_price <= 0 or allowance_mb(plan) < MIN_ALLOWANCE_MB:
+            continue
+        if spendable_balance is not None and Decimal(product_price(plan)) > spendable_balance:
+            continue
+        candidates.append(plan)
 
     # A larger allowance at no higher price ranks first by EUR/GB. At equal
     # size and cost the longer validity ranks first, then longer included VPN.
@@ -265,11 +282,7 @@ def ranked_mainland_plans(plans: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def best_mainland_plan_ids(plans: list[dict[str, Any]], spendable_balance: Decimal | None = None) -> set[str]:
-    """Fill spare slots with zero-stock offers only after all affordable choices."""
-    ranked = ranked_mainland_plans(plans)
-    if spendable_balance is not None:
-        # Python's stable sort preserves price per GB within each group.
-        ranked.sort(key=lambda plan: Decimal(product_price(plan)) > spendable_balance)
+    ranked = ranked_mainland_plans(plans, spendable_balance)
     if settings.TOP_PLAN_LIMIT > 0:
         ranked = ranked[: settings.TOP_PLAN_LIMIT]
     return {str(plan["id"]) for plan in ranked}

@@ -29,7 +29,7 @@ class CheckoutTests(unittest.IsolatedAsyncioTestCase):
             "id": "a",
             "sku": "CN10",
             "destination": "China",
-            "coverage": {"codes": ["CN"]},
+            "coverage": {"codes": ["CN"], "breakout_ip_country_code": "SG"},
             "data": {"megabytes": 10240},
             "validity_days": 30,
             "available": True,
@@ -197,9 +197,15 @@ class CheckoutTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "paid")
         self.assertEqual(store.get_order(result["order_id"])["quoted_unit_price"], "8.57")
 
-    async def test_visible_zero_stock_offer_cannot_be_purchased(self):
+    async def test_unaffordable_offer_is_unavailable_after_sync(self):
         catalogue.upsert_plans([self.raw], Decimal("8.56"))
-        self.assertTrue(store.get_plan(1)["available"])
+        self.assertFalse(store.get_plan(1)["available"])
+        response = await self.buy()
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(json.loads(response.body)["error_code"], "sku_unavailable")
+        self.create.assert_not_awaited()
+
+    async def test_balance_drop_after_sync_blocks_purchase(self):
         self.wallet.return_value["available_balance"] = Decimal("8.56")
         response = await self.buy()
         self.assertEqual(response.status_code, 409)

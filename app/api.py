@@ -70,6 +70,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         log.warning("%s", message)
     quotes.verify_source()
     util.init_db()
+    catalogue.deactivate_cached_hk_plans()
     # Serve cached catalogue immediately; stale data has zero sellable stock.
     spawn(catalogue.sync_catalogue(), "catalogue-initial-sync")
     spawn(worker_loop(), "order-worker")
@@ -290,15 +291,13 @@ async def products(page: int = 1, page_size: int = 20, include_inactive: bool = 
         return catalogue_not_ready()
     wallet = await catalogue.product_wallet_snapshot()
     reserved_cost = catalogue.reserved_wholesale_cost()
-    visible = bool(plans) and (include_inactive or any(bool(plan["available"]) for plan in plans))
-    bundle = (
-        presentation.product_bundle(plans, wallet, reserved_cost, wallet.get("catalogue_fresh"))
-        if visible and page == 1
-        else None
-    )
+    bundle = presentation.product_bundle(plans, wallet, reserved_cost, wallet.get("catalogue_fresh"))
+    if not include_inactive:
+        bundle["skus"] = [sku for sku in bundle["skus"] if sku["is_active"]]
+    visible = include_inactive or bool(bundle["skus"])
     return {
         "ok": True,
-        "items": [bundle] if bundle else [],
+        "items": [bundle] if visible and page == 1 else [],
         "total": 1 if visible else 0,
         "includes_inactive": include_inactive,
         "page": page,

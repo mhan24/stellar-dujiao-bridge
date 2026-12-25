@@ -45,7 +45,7 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
             "sku": "CN-10",
             "name": "China 10GB 30Days",
             "destination": "China",
-            "coverage": {"codes": ["CN"]},
+            "coverage": {"codes": ["CN"], "breakout_ip_country_code": "SG"},
             "available": True,
             "data": {"megabytes": 10240, "type": "fixed"},
             "validity_days": 30,
@@ -109,23 +109,78 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
             result = await api.products()
         self.assertGreater(result["items"][0]["skus"][0]["stock_quantity"], 0)
 
-    async def test_confirmed_zero_balance_still_publishes_zero_stock(self):
+    async def test_confirmed_zero_balance_deactivates_cached_offers(self):
         with patch.object(
             wallet_balance,
             "wallet_snapshot",
             AsyncMock(return_value={"available_balance": Decimal("0"), "currency": "EUR", "error": None}),
         ):
-            result = await api.products()
+            self.assertEqual((await api.products())["items"], [])
+            result = await api.products(include_inactive=True)
+        self.assertFalse(result["items"][0]["is_active"])
+        self.assertFalse(result["items"][0]["skus"][0]["is_active"])
         self.assertEqual(result["items"][0]["skus"][0]["stock_quantity"], 0)
 
-    async def test_stale_catalogue_still_pauses_sales_when_wallet_unavailable(self):
+    async def test_new_reservation_hides_only_the_unaffordable_sku(self):
+        other = dict(self.raw, id="other", sku="other", price={"currency": "EUR", "amount": "2.00"}, validity_days=1)
+        catalogue.upsert_plans([self.raw, other], Decimal("10"))
+        self.order()
+        with patch.object(
+            wallet_balance,
+            "wallet_snapshot",
+            AsyncMock(return_value=dict(self.wallet, available_balance=Decimal("12"))),
+        ):
+            public = (await api.products())["items"][0]
+            sync = (await api.products(include_inactive=True))["items"][0]
+        self.assertTrue(public["is_active"])
+        self.assertEqual([s["sku_code"] for s in public["skus"]], ["other"])
+        self.assertEqual({s["sku_code"]: s["is_active"] for s in sync["skus"]}, {"other": True, "CN-10": False})
+
+    async def test_stale_catalogue_pauses_sales_without_delisting_then_recovers(self):
+        with util.db_connect() as db:
+            db.execute(
+                "UPDATE bridge_state SET value=? WHERE key='catalogue_synced_at'",
+                (util.iso(util.now() - timedelta(minutes=6)),),
+            )
         with (
-            patch.object(catalogue, "catalogue_is_fresh", return_value=False),
+            patch.object(settings, "SYNC_INTERVAL_SECONDS", 60),
             patch.object(wallet_balance, "wallet_snapshot", AsyncMock()) as wallet,
         ):
-            result = await api.products()
+            result = await api.products(include_inactive=True)
+            detail = await api.product(settings.PRODUCT_BUNDLE_ID)
+            public = await api.products()
+            self.assertEqual(catalogue.wallet_capacity_for_plan(self.plan, self.wallet, Decimal(0)), 0)
         wallet.assert_not_awaited()
-        self.assertEqual(result["items"][0]["skus"][0]["stock_quantity"], 0)
+        self.assertEqual(public["items"], [])
+        self.assertEqual(public["total"], 0)
+        self.assertEqual(result["total"], 1)
+        bundle = result["items"][0]
+        self.assertEqual(detail["product"], bundle)
+        self.assertTrue(bundle["is_active"])
+        sku = bundle["skus"][0]
+        self.assertFalse(sku["is_active"])
+        self.assertEqual(sku["stock_quantity"], 0)
+        self.assertEqual(sku["stock_status"], "out_of_stock")
+
+        with (
+            patch.object(catalogue, "read_plan_pages", AsyncMock(return_value=[self.raw])),
+            patch.object(wallet_balance, "wallet_snapshot", AsyncMock(return_value=self.wallet)),
+        ):
+            await catalogue.fetch_catalogue()
+            recovered = (await api.products(include_inactive=True))["items"][0]
+            self.assertEqual((await api.products())["items"], [recovered])
+        self.assertTrue(recovered["is_active"])
+        self.assertEqual(recovered["id"], bundle["id"])
+        self.assertEqual(recovered["skus"][0]["id"], sku["id"])
+        self.assertTrue(recovered["skus"][0]["is_active"])
+        self.assertGreater(recovered["skus"][0]["stock_quantity"], 0)
+
+    async def test_stale_catalogue_does_not_relist_retired_plans(self):
+        catalogue.upsert_plans([])
+        with patch.object(catalogue, "catalogue_is_fresh", return_value=False):
+            bundle = (await api.products(include_inactive=True))["items"][0]
+        self.assertFalse(bundle["is_active"])
+        self.assertFalse(bundle["skus"][0]["is_active"])
 
     async def test_read_retries_transport_failure_but_purchase_does_not(self):
         request = httpx.Request("GET", "https://stellar.test/plans")
@@ -156,11 +211,15 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
         create.assert_not_awaited()
 
     async def test_purchase_rejects_loss_of_macao_even_when_new_coverage_is_eligible(self):
-        original = dict(self.raw, destination="China (mainland HK Macao)", coverage={"codes": ["CN", "HK", "MO"]})
+        original = dict(
+            self.raw,
+            destination="China (mainland HK Macao)",
+            coverage={"codes": ["CN", "HK", "MO"], "breakout_ip_country_code": "SG"},
+        )
         catalogue.upsert_plans([original])
         plan = store.get_plan(self.plan["id"])
         order_id = orders.create_local_order(plan, 1, "coverage", "", quoted_unit_price="10.00")
-        revised = dict(original, coverage={"codes": ["CN", "HK"]})
+        revised = dict(original, coverage={"codes": ["CN", "HK"], "breakout_ip_country_code": "SG"})
         with (
             patch.object(stellar_client.stellar, "get_plan", AsyncMock(return_value={"data": revised})),
             patch.object(stellar_client.stellar, "create_order", AsyncMock()) as create,
@@ -377,7 +436,10 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
             )
             for i in range(1, 32)
         ]
-        plans[30].update(destination="China (mainland HK Macao)", coverage={"codes": ["CN", "MO", "HK"]})
+        plans[30].update(
+            destination="China (mainland HK Macao)",
+            coverage={"codes": ["CN", "MO", "HK"], "breakout_ip_country_code": "SG"},
+        )
         pages = [
             {"data": batch, "meta": {"current_page": i, "last_page": 2, "total": len(plans)}}
             for i, batch in enumerate([plans[10:], plans[:10]], 1)
@@ -424,6 +486,29 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(catalogue.catalogue_is_fresh())
         fetch.assert_awaited_once_with([self.raw["id"]])
+
+    async def test_delta_retires_plan_that_switches_to_hk_exit(self):
+        changed = dict(self.raw, coverage={"codes": ["CN"], "breakout_ip_country_code": "HK"})
+        with (
+            patch.object(stellar_client.stellar, "plans_by_ids", AsyncMock(return_value=[changed])),
+            patch.object(wallet_balance, "wallet_snapshot", AsyncMock(return_value=self.wallet)),
+        ):
+            await catalogue.reconcile_catalogue_event({"data": {"plan_ids": [changed["id"]]}}, util.iso())
+            bundle = (await api.products(include_inactive=True))["items"][0]
+        self.assertFalse(bundle["is_active"])
+        self.assertFalse(bundle["skus"][0]["is_active"])
+        self.assertEqual(bundle["skus"][0]["stock_quantity"], 0)
+        self.assertEqual(store.get_plan(self.plan["id"])["upstream_active"], 1)
+
+    async def test_cached_hk_exit_is_retired_before_first_sync(self):
+        hk = dict(self.raw, id="old", sku="old", coverage={"codes": ["CN"], "breakout_ip_country_code": "HK"})
+        catalogue.upsert_plans([self.raw, hk])
+        with util.db_connect() as db:
+            db.execute("UPDATE plans SET available = 1, published = 1 WHERE stellar_plan_id = 'old'")
+        catalogue.deactivate_cached_hk_plans()
+        active, retired = presentation.available_plan_rows()
+        self.assertEqual((active["sku_code"], active["available"]), ("CN-10", 1))
+        self.assertEqual((retired["sku_code"], retired["available"], retired["upstream_active"]), ("old", 0, 1))
 
     async def test_failed_delta_does_not_remove_products(self):
         with patch.object(

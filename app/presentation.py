@@ -132,7 +132,7 @@ def product_from_plan(plan: dict[str, Any], stock_quantity: int | None = None) -
         "member_price": catalogue.product_price(raw),
         "stock_status": "unlimited" if stock_quantity < 0 else stock_status_for_quantity(stock_quantity),
         "stock_quantity": stock_quantity,
-        "is_active": bool(plan["available"]),
+        "is_active": bool(plan["available"]) and stock_quantity != 0,
     }
     return {
         "id": plan["id"],
@@ -149,7 +149,7 @@ def product_from_plan(plan: dict[str, Any], stock_quantity: int | None = None) -
         "currency": plan["currency"],
         "fulfillment_type": "auto",
         "manual_form_schema": None,
-        "is_active": bool(plan["available"]),
+        "is_active": sku["is_active"],
         "category_id": ESIM_CATEGORY_ID,
         "skus": [sku],
         "created_at": plan["updated_at"],
@@ -173,19 +173,23 @@ def product_bundle(
 ) -> dict[str, Any]:
     if not plans:
         raise ValueError("at least one plan is required")
+    stale = False
     if wallet is not None:
         reserved_cost = reserved_cost if reserved_cost is not None else Decimal("0")
         fresh = catalogue.catalogue_is_fresh() if catalogue_fresh is None else catalogue_fresh
+        stale = not fresh
         stock_quantities = {
             int(plan["id"]): catalogue.wallet_capacity_for_plan(plan, wallet, reserved_cost, fresh) for plan in plans
         }
     else:
-        stock_quantities = {int(plan["id"]): -1 for plan in plans}
+        stock_quantities = {int(plan["id"]): -1 if plan["available"] else 0 for plan in plans}
     skus = [product_from_plan(plan, stock_quantities[int(plan["id"])])["skus"][0] for plan in plans]
-    active_sku_count = sum(bool(sku["is_active"]) for sku in skus)
     active = [sku for sku in skus if sku["is_active"]]
-    stocked = [sku for sku in active if sku["stock_quantity"] != 0]
-    prices = [Decimal(str(sku["price_amount"])) for sku in stocked or active or skus]
+    # Dujiao restores SKU stock but never automatically re-lists the parent.
+    # An expired snapshot pauses sales without retiring the last selection.
+    keep_listed = stale and any(plan["available"] for plan in plans)
+    active_sku_count = len(active)
+    prices = [Decimal(str(sku["price_amount"])) for sku in active or skus]
     updated_at = max(str(plan["updated_at"] or "") for plan in plans)
     return {
         "id": settings.PRODUCT_BUNDLE_ID,
@@ -199,9 +203,9 @@ def product_bundle(
             "en": "All plans cover mainland China. Some also cover Hong Kong or both Hong Kong and Macao. Check each SKU for coverage, data and validity.",
         },
         "content": {
-            "zh-CN": f"<p>{active_sku_count} 个 SKU，按每 GB 单价优选。请查看各档覆盖地区、流量和有效期。香港出口仅指 IP 出口。</p>",
-            "zh-TW": f"<p>{active_sku_count} 個 SKU，按每 GB 單價精選。請查看各檔覆蓋地區、流量和有效期。香港出口僅指 IP 出口。</p>",
-            "en-US": f"<p>{active_sku_count} SKUs selected by lowest price per GB. Check coverage, data and validity. The IP location is separate from coverage.</p>",
+            "zh-CN": f"<p>{active_sku_count} 个 SKU，均使用非香港 IP 出口，按每 GB 单价优选。请查看各档覆盖地区、流量和有效期。</p>",
+            "zh-TW": f"<p>{active_sku_count} 個 SKU，均使用非香港 IP 出口，按每 GB 單價精選。請查看各檔覆蓋地區、流量和有效期。</p>",
+            "en-US": f"<p>{active_sku_count} SKUs with IP addresses outside Hong Kong, selected by lowest price per GB. Check coverage, data and validity.</p>",
         },
         "seo_meta": {},
         "images": [],
@@ -212,7 +216,7 @@ def product_bundle(
         "currency": plans[0]["currency"],
         "fulfillment_type": "auto",
         "manual_form_schema": None,
-        "is_active": any(bool(plan["available"]) for plan in plans),
+        "is_active": bool(active) or keep_listed,
         "category_id": ESIM_CATEGORY_ID,
         "skus": skus,
         "created_at": min(str(plan["updated_at"] or "") for plan in plans),
